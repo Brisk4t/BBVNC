@@ -134,8 +134,9 @@ PSRAM, set `CONFIG_SPIRAM_MODE_QUAD`.
 
 ## Phone app
 
-Install: a prebuilt, unsigned copy is in `phone/release/` (`BBDisplay.jad`
-and `BBDisplay.cod`; a fresh build lands in `phone/deliverables/Java/`). Open
+Install: download `BBDisplay.jad` and `BBDisplay.cod` from the
+[latest release](https://github.com/Brisk4t/LVGL_9780/releases/latest)
+(prebuilt, unsigned; a fresh build lands in `phone/deliverables/Java/`). Open
 the `.jad` from the phone's browser (serve both files over HTTP), or copy both
 to the SD card and open the `.jad` from Media → Explore. Close BB Display
 completely first, or the phone may need a reboot to finish the update.
