@@ -3,8 +3,6 @@ package com.brisk4t.bbvnc;
 import net.rim.device.api.system.Characters;
 import net.rim.device.api.ui.Field;
 import net.rim.device.api.ui.FieldChangeListener;
-import net.rim.device.api.ui.component.ButtonField;
-import net.rim.device.api.ui.component.LabelField;
 import net.rim.device.api.ui.container.PopupScreen;
 import net.rim.device.api.ui.container.VerticalFieldManager;
 
@@ -16,7 +14,8 @@ final class SpeedPopup extends PopupScreen {
 
     SpeedPopup(int speed, final Listener listener) {
         super(new VerticalFieldManager());
-        add(new LabelField("Roll left or right to change; roll down to Done.", LabelField.NON_FOCUSABLE));
+        Theme.popup(this);
+        add(Theme.label("Roll left or right to change; roll down to Done.", Field.NON_FOCUSABLE));
         final SliderField slider = speedSlider(speed);
         slider.setChangeListener(new FieldChangeListener() {
             public void fieldChanged(Field field, int context) {
@@ -24,7 +23,7 @@ final class SpeedPopup extends PopupScreen {
             }
         });
         add(slider);
-        ButtonField done = new ButtonField("Done", ButtonField.CONSUME_CLICK | Field.FIELD_HCENTER);
+        Theme.Button done = new Theme.Button("Done", Field.FIELD_HCENTER);
         done.setChangeListener(new FieldChangeListener() {
             public void fieldChanged(Field field, int context) {
                 close();

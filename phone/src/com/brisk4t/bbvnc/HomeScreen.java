@@ -2,13 +2,11 @@ package com.brisk4t.bbvnc;
 
 import net.rim.device.api.system.WLANInfo;
 import net.rim.device.api.ui.Field;
-import net.rim.device.api.ui.Font;
 import net.rim.device.api.ui.MenuItem;
 import net.rim.device.api.ui.UiApplication;
 import net.rim.device.api.ui.component.Dialog;
 import net.rim.device.api.ui.component.LabelField;
 import net.rim.device.api.ui.component.Menu;
-import net.rim.device.api.ui.component.SeparatorField;
 import net.rim.device.api.ui.container.MainScreen;
 import net.rim.device.api.ui.container.VerticalFieldManager;
 
@@ -18,14 +16,13 @@ import net.rim.device.api.ui.container.VerticalFieldManager;
  */
 final class HomeScreen extends MainScreen {
     private final Settings settings = Settings.load();
-    private final LabelField wifi = new LabelField("", LabelField.NON_FOCUSABLE);
+    private final LabelField wifi = Theme.hint("");
     private final VerticalFieldManager list = new VerticalFieldManager();
 
     HomeScreen() {
-        setTitle("BBVNC");
-        wifi.setFont(wifi.getFont().derive(Font.PLAIN, wifi.getFont().getHeight() * 4 / 5));
+        Theme.apply(this, "BBVNC");
         add(wifi);
-        add(new SeparatorField());
+        add(Theme.separator());
         add(list);
         refresh();
     }
@@ -46,7 +43,7 @@ final class HomeScreen extends MainScreen {
                     connect(c);
                 }
             }));
-            list.add(new SeparatorField());
+            list.add(Theme.separator());
         }
         list.add(new ConnectionRow(null, "Add connection",
                                    "An ESP32 display, or any computer running a VNC server", new Runnable() {

@@ -2,16 +2,14 @@ package com.brisk4t.bbvnc;
 
 import net.rim.device.api.ui.Field;
 import net.rim.device.api.ui.FieldChangeListener;
-import net.rim.device.api.ui.Font;
 import net.rim.device.api.ui.component.CheckboxField;
 import net.rim.device.api.ui.component.LabelField;
-import net.rim.device.api.ui.component.SeparatorField;
 import net.rim.device.api.ui.container.MainScreen;
 
 /** App settings; each change is saved as it is made. */
 final class SettingsScreen extends MainScreen {
     SettingsScreen(final Settings settings) {
-        setTitle("Settings");
+        Theme.apply(this, "Settings");
 
         final SliderField speed = SpeedPopup.speedSlider(settings.cursorSpeed);
         speed.setChangeListener(new FieldChangeListener() {
@@ -23,9 +21,9 @@ final class SettingsScreen extends MainScreen {
         add(speed);
         add(hint("Roll left or right to change. Faster finger movements move the cursor further, like a laptop "
                  + "touchpad."));
-        add(new SeparatorField());
+        add(Theme.separator());
 
-        final CheckboxField awake = new CheckboxField("Keep Wi-Fi awake", settings.keepAwake);
+        final CheckboxField awake = Theme.checkbox("Keep Wi-Fi awake", settings.keepAwake);
         awake.setChangeListener(new FieldChangeListener() {
             public void fieldChanged(Field field, int context) {
                 settings.keepAwake = awake.getChecked();
@@ -35,9 +33,9 @@ final class SettingsScreen extends MainScreen {
         add(awake);
         add(hint("Sends a little traffic all the time, so the phone's Wi-Fi power saving doesn't add lag. "
                  + "Uses more battery."));
-        add(new SeparatorField());
+        add(Theme.separator());
 
-        final CheckboxField stats = new CheckboxField("Show statistics", settings.showStats);
+        final CheckboxField stats = Theme.checkbox("Show statistics", settings.showStats);
         stats.setChangeListener(new FieldChangeListener() {
             public void fieldChanged(Field field, int context) {
                 settings.showStats = stats.getChecked();
@@ -50,9 +48,7 @@ final class SettingsScreen extends MainScreen {
     }
 
     static LabelField hint(String text) {
-        LabelField l = new LabelField(text, LabelField.NON_FOCUSABLE);
-        l.setFont(l.getFont().derive(Font.PLAIN, l.getFont().getHeight() * 4 / 5));
-        return l;
+        return Theme.hint(text);
     }
 
     protected boolean onSavePrompt() {
