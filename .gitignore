@@ -1,0 +1,12 @@
+# ESP-IDF
+build/
+managed_components/
+dependencies.lock
+sdkconfig
+sdkconfig.old
+
+# Phone app build output
+phone/deliverables/
+
+# Host tests
+test/out/

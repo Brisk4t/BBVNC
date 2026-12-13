@@ -1,0 +1,165 @@
+# LVGL_9780
+
+A BlackBerry Bold 9780 as the display, trackpad and keyboard of an ESP32
+running LVGL, over Wi-Fi.
+
+On the ESP32 it is an ordinary `esp_lcd` display plus an `esp_lcd_touch`
+controller, so `esp_lvgl_port` and existing LVGL apps run on it unchanged.
+On the phone, the **BB Display** app shows the screen and sends input back.
+
+```
+ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / TCP ══▶ BB Display (9780)
+                ◀─touch/keys──                              ◀══ trackpad, keyboard
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `components/esp_lcd_bb9780` | Panel IO (TCP server + emulated display controller), panel and touch drivers, key events |
+| `components/bb9780_lvgl` | LVGL keypad (keyboard) and encoder (trackpad focus navigation) input devices |
+| `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + LVGL widgets demo, with a trackpad-mode button |
+| `phone` | BB Display, the BlackBerry OS 6 app (Java, unsigned) |
+| `test` | Host tests: tile codec (C) and the phone's decoder against it (Java) |
+| `docs/protocol.md` | Wire protocol |
+
+## Using the driver
+
+The setup is the one for an SPI panel with three different constructors:
+
+```c
+esp_lcd_panel_io_handle_t io;
+esp_lcd_panel_io_bb9780_config_t io_cfg = ESP_LCD_PANEL_IO_BB9780_DEFAULT_CONFIG();
+esp_lcd_new_panel_io_bb9780(&io_cfg, &io);          // after Wi-Fi is started
+
+esp_lcd_panel_handle_t panel;
+esp_lcd_panel_dev_config_t panel_cfg = {
+    .reset_gpio_num = -1,
+    .data_endian = LCD_RGB_DATA_ENDIAN_LITTLE,       // LVGL's native RGB565: no swap_bytes needed
+    .bits_per_pixel = 16,
+};
+esp_lcd_new_panel_bb9780(io, &panel_cfg, &panel);
+esp_lcd_panel_reset(panel);
+esp_lcd_panel_init(panel);
+esp_lcd_panel_disp_on_off(panel, true);
+
+esp_lcd_touch_handle_t touch;
+esp_lcd_touch_config_t touch_cfg = {.x_max = 480, .y_max = 360, .rst_gpio_num = -1, .int_gpio_num = -1};
+esp_lcd_touch_new_bb9780(io, &touch_cfg, &touch);
+
+// ...then lvgl_port_add_disp() / lvgl_port_add_touch() as usual, and optionally
+// (with the LVGL lock held, before creating the UI so its widgets join the group):
+bb9780_lvgl_add_keypad(io, disp);                    // keyboard
+bb9780_lvgl_add_encoder(io, disp);                   // trackpad as an encoder
+bb9780_lvgl_set_nav_mode(io, ESP_LCD_BB9780_NAV_ENCODER); // the phone follows; any time, also at run time
+```
+
+Add the components to a project's `main/idf_component.yml`:
+
+```yaml
+dependencies:
+  esp_lcd_bb9780:
+    path: <this repo>/components/esp_lcd_bb9780
+  bb9780_lvgl:
+    path: <this repo>/components/bb9780_lvgl
+```
+
+What maps to what:
+
+- **Drawing:** `draw_bitmap` copies into a 480×360 RGB565 framebuffer
+  (338 KiB, in PSRAM when there is some) and completes at once. A sender task
+  streams the changed areas, compressed (palette, runs and copies from the
+  row above), so a slow link drops intermediate frames instead of slowing
+  LVGL down. It keeps a second copy of what the phone shows (another 338 KiB)
+  and shrinks each tile to the pixels that really changed, since LVGL redraws
+  whole widgets for small changes. Scrolled or slid content is detected and
+  moved on the phone, so a scroll only sends the uncovered strip. The 9780's
+  Wi-Fi tops out around 350 KiB/s, so small changes and scrolls are quick but
+  a full-screen redraw of new content takes a few hundred milliseconds. A phone that connects
+  late, or reconnects, gets the whole screen; the app never has to redraw.
+- **Panel ops:** `mirror`, `swap_xy` (so `esp_lvgl_port` rotation works),
+  `invert_color`, `set_gap`, `disp_on_off` and `disp_sleep` behave as on a
+  MIPI-DCS panel. `set_brightness` isn't supported: the phone's backlight API
+  needs a RIM signature.
+- **Trackpad:** two modes, both LVGL input devices; the ESP32 chooses with
+  `esp_lcd_bb9780_set_nav_mode()` (or `bb9780_lvgl_set_nav_mode()`, which
+  also focuses a first widget) and the phone follows, also at run time.
+  - *Pointer* (default): moves a cursor drawn on the phone. A click is a touch
+    at the cursor; holding the click while moving drags, which scrolls lists.
+    Works with any LVGL UI.
+  - *Encoder*: no cursor. Rolling moves focus to the next/previous widget and
+    a click presses it; in sliders, rollers etc. click to edit, roll to change,
+    click again to finish. It feels like the phone's own menus, but only
+    reaches widgets in the default group (created by `bb9780_lvgl_add_*()`).
+    `encoder_step` in the IO config (or `esp_lcd_bb9780_set_encoder_step()`)
+    sets trackpad units per step, default 2; higher is less sensitive.
+- **Keyboard:** characters, Enter, Backspace, Del and Back (Esc), plus arrow
+  keys with Alt + trackpad. `bb9780_lvgl_add_keypad()` feeds them to LVGL;
+  without LVGL, use `esp_lcd_bb9780_read_key()`.
+- **Extras:** `esp_lcd_bb9780_vibrate()`, `esp_lcd_bb9780_tone()`,
+  `esp_lcd_bb9780_get_stats()` (bytes, tiles, round-trip time) and a
+  connect/disconnect callback.
+
+Needs ESP-IDF 6.1 (the only version tested) and Wi-Fi; that means an
+ESP32-S3 or another Wi-Fi chip with PSRAM. Bluetooth can't work: the S3 only
+has Bluetooth LE and the 9780 only has Classic.
+
+## Example
+
+```bash
+. ~/.espressif/tools/activate_idf_v6.1.sh
+cd examples/lvgl_demo
+idf.py set-target esp32s3 build flash monitor
+```
+
+It starts a Wi-Fi access point **BB9780-LVGL** (password `blackberry`) and
+runs LVGL's widgets demo with the trackpad in encoder mode. It hides the
+demo's on-screen keyboard, since the phone has a real one. A small button in
+the bottom-right corner (*Cursor* / *Focus*) switches trackpad modes from
+LVGL. `idf.py menuconfig` → *BB9780 demo* switches to joining an existing
+network, changes the network name and password, picks the starting trackpad
+mode, or swaps in a test screen. The test screen covers typing, vibrate, tone, an
+animation and live link statistics.
+
+`sdkconfig.defaults` assumes octal PSRAM (N8R8/N16R8 modules); for quad
+PSRAM, set `CONFIG_SPIRAM_MODE_QUAD`.
+
+## Phone app
+
+Install: open `phone/deliverables/Java/BBDisplay.jad` from the phone's
+browser (serve the `.jad` and `.cod` over HTTP), or copy both to the SD card
+and open the `.jad` from Media → Explore.
+
+1. Join the ESP32's Wi-Fi network on the phone.
+2. Open **BB Display**, check the address (`192.168.4.1` in access point
+   mode) and press **Connect**.
+3. The screen appears. Menu → *Show statistics* shows KiB/s, frames/s and
+   round-trip time, the milliseconds per second the phone spends decoding
+   tiles and painting (near 1000 means the phone is the bottleneck), the
+   pixel format and the trackpad mode the ESP32 chose (*cursor* or *focus*). Menu → *Disconnect* leaves (Back is sent to the ESP32 as
+   Esc).
+
+The phone reconnects by itself when the ESP32 reboots.
+
+Build (needs RIM's `rapc.jar` and `net_rim_api.jar` from the BlackBerry
+JDE 6.0, plus a JDK 6–8):
+
+```bash
+JDE_HOME=/path/to/jde JAVA_HOME=/path/to/jdk8 phone/build.sh
+```
+
+**Signing:** RIM's signing service is gone, so the app uses only APIs that
+need no signature. The build fails if `rapc` reports that a signature is
+needed. Among the APIs checked, these need one: `Display.getWidth()`,
+`BrowserField`, `Backlight`, `PersistentStore` and `javax.bluetooth`. The
+app gets its size from `layout()` and stores settings in RMS instead.
+
+## Tests
+
+```bash
+test/run.sh
+```
+
+This runs the C tile codec under ASan/UBSan (round trips, run-length
+boundaries, overflow guard, compression of flat areas), then decodes the C
+encoder's output with the phone's Java decoder.

@@ -1,0 +1,10 @@
+version: "0.1.0"
+description: "LVGL keypad input device for the BB9780 display driver"
+dependencies:
+  idf: ">=6.1"
+  lvgl/lvgl:
+    version: ">=9.2,<10"
+    public: true
+  esp_lcd_bb9780:
+    path: ../esp_lcd_bb9780
+    public: true

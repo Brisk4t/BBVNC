@@ -1,0 +1,5 @@
+# LVGL on a BlackBerry Bold 9780 over Wi-Fi (ESP32-S3)
+cmake_minimum_required(VERSION 3.22)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+idf_build_set_property(MINIMAL_BUILD ON)
+project(bb9780_lvgl_demo)

@@ -1,0 +1,8 @@
+dependencies:
+  idf: ">=6.1"
+  espressif/esp_lvgl_port: "^2.9"
+  lvgl/lvgl: "^9.2"
+  esp_lcd_bb9780:
+    path: ../../../components/esp_lcd_bb9780
+  bb9780_lvgl:
+    path: ../../../components/bb9780_lvgl

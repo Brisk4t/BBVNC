@@ -1,0 +1,67 @@
+menu "BB9780 demo"
+
+    choice DEMO_WIFI_MODE
+        prompt "Wi-Fi mode"
+        default DEMO_WIFI_AP
+        help
+            Access point: the ESP32 creates a network and the phone joins it
+            (the phone connects to 192.168.4.1). Station: both join an
+            existing network; the ESP32 logs the address to type on the phone.
+
+        config DEMO_WIFI_AP
+            bool "Access point"
+        config DEMO_WIFI_STA
+            bool "Station (join a network)"
+    endchoice
+
+    config DEMO_WIFI_SSID
+        string "Network name"
+        default "BB9780-LVGL"
+
+    config DEMO_WIFI_PASSWORD
+        string "Password (8+ characters)"
+        default "blackberry"
+
+    config DEMO_WIFI_CHANNEL
+        int "Access point channel"
+        depends on DEMO_WIFI_AP
+        range 1 13
+        default 6
+
+    choice DEMO_NAV
+        prompt "Trackpad mode at start"
+        default DEMO_NAV_ENCODER
+        help
+            Encoder: the trackpad moves focus between widgets and clicks the
+            focused one, like the phone's own menus. Pointer: the phone shows
+            a cursor and a click is a touch. A button in the corner of the
+            screen switches between them at run time.
+
+        config DEMO_NAV_ENCODER
+            bool "Encoder (focus navigation)"
+        config DEMO_NAV_POINTER
+            bool "Pointer (cursor)"
+    endchoice
+
+    choice DEMO_UI
+        prompt "User interface"
+        default DEMO_UI_WIDGETS
+
+        config DEMO_UI_WIDGETS
+            bool "LVGL widgets demo (unmodified)"
+            select LV_USE_DEMO_WIDGETS
+        config DEMO_UI_TEST
+            bool "BB9780 test screen (keyboard, vibrate, tone, stats)"
+    endchoice
+
+    config DEMO_LIGHT_UI
+        bool "Lighter styles: no shadows, transitions or scroll coasting"
+        default y
+        help
+            Every changed pixel crosses Wi-Fi. Shadows enlarge and blur each
+            redraw, press transitions and scroll momentum turn one change
+            into many frames. This removes them from the widgets on screen
+            at start. sdkconfig.defaults also turns off the default theme's
+            transitions and grow-on-press.
+
+endmenu
