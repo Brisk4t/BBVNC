@@ -4,43 +4,94 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.util.Vector;
 
 import javax.microedition.rms.RecordStore;
 
-/** Connection settings, kept in an RMS record store (unsigned, unlike PersistentStore). */
+/**
+ * The saved connections and app settings, kept in an RMS record store
+ * (unsigned, unlike PersistentStore). Records from 0.6.x and older, one
+ * ESP32 address plus one VNC address, are turned into connections.
+ */
 final class Settings {
     private static final String STORE = "BBDisplay";
+    private static final int MAGIC = 0x42424432; // "BBD2"; the old record started with a short string length
 
-    String host = "192.168.4.1";
-    int port = 7070;
-    int cursorSpeed = Pointer.DEFAULT_SPEED; // Pointer.MIN_SPEED..MAX_SPEED
+    final Vector connections = new Vector(); // of Connection, most recently used first
+    int cursorSpeed = Pointer.DEFAULT_SPEED;  // Pointer.MIN_SPEED..MAX_SPEED
     boolean showStats;
-    boolean keepAwake = true; // Link.KEEP_AWAKE_MS traffic so the phone's Wi-Fi doesn't doze
+    boolean keepAwake = true; // a little traffic so the phone's Wi-Fi doesn't doze
+
+    Connection connection(int i) {
+        return (Connection) connections.elementAt(i);
+    }
+
+    /** Puts c first, so the list opens on what was used last. */
+    void used(Connection c) {
+        connections.removeElement(c);
+        connections.insertElementAt(c, 0);
+        save();
+    }
 
     static Settings load() {
         Settings s = new Settings();
+        boolean fresh = true; // nothing saved yet: start with the ESP32's own network address
         RecordStore rs = null;
         try {
             rs = RecordStore.openRecordStore(STORE, true);
             if (rs.getNumRecords() > 0) {
-                DataInputStream in = new DataInputStream(new ByteArrayInputStream(rs.getRecord(1)));
-                s.host = in.readUTF();
-                s.port = in.readInt();
-                int oldSpeed = in.readInt(); // 0.4.0 and older: slow, normal, fast
-                s.cursorSpeed = oldSpeed == 0 ? 3 : oldSpeed == 2 ? 8 : Pointer.DEFAULT_SPEED;
-                s.showStats = in.readBoolean();
-                s.keepAwake = in.readBoolean(); // absent in records from 0.3.0 and older: stays true
-                int speed = in.readInt();       // absent before 0.5.0
-                s.cursorSpeed = Math.max(Pointer.MIN_SPEED, Math.min(Pointer.MAX_SPEED, speed));
+                fresh = false;
+                byte[] data = rs.getRecord(1);
+                DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
+                if (in.readInt() == MAGIC) {
+                    s.read(in);
+                }
+                else {
+                    s.readOld(new DataInputStream(new ByteArrayInputStream(data)));
+                }
             }
         }
         catch (Exception e) {
-            // Missing or old-format record: keep the defaults
+            // Missing or damaged record: keep what was read
         }
         finally {
             close(rs);
         }
+        if (fresh) {
+            s.connections.addElement(new Connection("ESP32 display", Connection.ESP32, "192.168.4.1",
+                                                    Connection.ESP32_PORT));
+        }
         return s;
+    }
+
+    private void read(DataInputStream in) throws Exception {
+        cursorSpeed = Math.max(Pointer.MIN_SPEED, Math.min(Pointer.MAX_SPEED, in.readInt()));
+        showStats = in.readBoolean();
+        keepAwake = in.readBoolean();
+        int n = in.readInt();
+        for (int i = 0; i < n; i++) {
+            Connection c = new Connection(in.readUTF(), in.readInt(), in.readUTF(), in.readInt());
+            c.password = in.readUTF();
+            connections.addElement(c);
+        }
+    }
+
+    // 0.6.x and older: one ESP32 and one VNC address; fields were appended over versions
+    private void readOld(DataInputStream in) throws Exception {
+        connections.addElement(new Connection("ESP32 display", Connection.ESP32, in.readUTF(), in.readInt()));
+        in.readInt(); // the old three-step speed
+        showStats = in.readBoolean();
+        keepAwake = in.readBoolean();
+        cursorSpeed = Math.max(Pointer.MIN_SPEED, Math.min(Pointer.MAX_SPEED, in.readInt()));
+        int protocol = in.readInt();
+        Connection vnc = new Connection("Computer", Connection.VNC, in.readUTF(), in.readInt());
+        vnc.password = in.readUTF();
+        if (protocol == Connection.VNC) {
+            connections.insertElementAt(vnc, 0); // used last
+        }
+        else {
+            connections.addElement(vnc);
+        }
     }
 
     void save() {
@@ -48,12 +99,19 @@ final class Settings {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bytes);
-            out.writeUTF(host);
-            out.writeInt(port);
-            out.writeInt(1); // the old three-step speed, kept so the record layout stays readable
+            out.writeInt(MAGIC);
+            out.writeInt(cursorSpeed);
             out.writeBoolean(showStats);
             out.writeBoolean(keepAwake);
-            out.writeInt(cursorSpeed);
+            out.writeInt(connections.size());
+            for (int i = 0; i < connections.size(); i++) {
+                Connection c = connection(i);
+                out.writeUTF(c.name);
+                out.writeInt(c.type);
+                out.writeUTF(c.host);
+                out.writeInt(c.port);
+                out.writeUTF(c.password);
+            }
             byte[] data = bytes.toByteArray();
             rs = RecordStore.openRecordStore(STORE, true);
             if (rs.getNumRecords() > 0) {

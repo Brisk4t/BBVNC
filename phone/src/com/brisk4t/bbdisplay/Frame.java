@@ -46,6 +46,11 @@ final class Frame extends Field {
 
     private int ox; // framebuffer position on the screen (centred)
     private int oy;
+    // The part of a framebuffer larger than the screen that is shown (its top
+    // left); it follows the cursor. Screen = (ox + x - vx, oy + y - vy).
+    private int vx;
+    private int vy;
+    private static final int PAN_MARGIN = 24; // the view moves when the cursor gets this close to an edge
     private int cx; // cursor as drawn, framebuffer coordinates
     private int cy;
     private int tx; // where the trackpad has sent it: the drawn cursor glides there
@@ -70,6 +75,8 @@ final class Frame extends Field {
     private void centre() {
         ox = Math.max(0, (getWidth() - fbW) / 2);
         oy = Math.max(0, (getHeight() - fbH) / 2);
+        vx = Math.max(0, Math.min(vx, fbW - getWidth()));
+        vy = Math.max(0, Math.min(vy, fbH - getHeight()));
     }
 
     // ---- called from the link thread ------------------------------------
@@ -91,6 +98,7 @@ final class Frame extends Field {
         }
         synchronized (UiApplication.getEventLock()) {
             centre();
+            follow(); // a big remote screen opens with the view around the cursor
             invalidate();
         }
     }
@@ -155,7 +163,7 @@ final class Frame extends Field {
             dirtyX1 = dirtyY1 = -1;
         }
         synchronized (UiApplication.getEventLock()) {
-            invalidate(ox + x0, oy + y0, x1 - x0, y1 - y0);
+            invalidate(ox + x0 - vx, oy + y0 - vy, x1 - x0, y1 - y0);
         }
     }
 
@@ -228,7 +236,31 @@ final class Frame extends Field {
         invalidateCursor();
         cx = nx;
         cy = ny;
-        invalidateCursor();
+        if (!follow()) {
+            invalidateCursor();
+        }
+        return true;
+    }
+
+    // Moves the view of a framebuffer larger than the screen so the cursor
+    // stays PAN_MARGIN from its edges; returns true (and repaints) if it moved
+    private boolean follow() {
+        int w = getWidth(), h = getHeight();
+        int nvx = vx, nvy = vy;
+        if (fbW > w) {
+            nvx = Math.max(Math.min(nvx, cx - PAN_MARGIN), cx + PAN_MARGIN - w);
+            nvx = Math.max(0, Math.min(nvx, fbW - w));
+        }
+        if (fbH > h) {
+            nvy = Math.max(Math.min(nvy, cy - PAN_MARGIN), cy + PAN_MARGIN - h);
+            nvy = Math.max(0, Math.min(nvy, fbH - h));
+        }
+        if (nvx == vx && nvy == vy) {
+            return false;
+        }
+        vx = nvx;
+        vy = nvy;
+        invalidate();
         return true;
     }
 
@@ -252,7 +284,7 @@ final class Frame extends Field {
     }
 
     private void invalidateCursor() {
-        invalidate(ox + cx - 1, oy + cy - 1, CURSOR_W + 2, CURSOR_H + 2);
+        invalidate(ox + cx - vx - 1, oy + cy - vy - 1, CURSOR_W + 2, CURSOR_H + 2);
     }
 
     protected void paint(Graphics g) {
@@ -262,12 +294,12 @@ final class Frame extends Field {
         synchronized (fbLock) {
             if (fb != null && displayOn) {
                 long t0 = System.currentTimeMillis();
-                g.drawBitmap(ox, oy, fbW, fbH, fb, 0, 0);
+                g.drawBitmap(ox, oy, Math.min(fbW, getWidth()), Math.min(fbH, getHeight()), fb, vx, vy);
                 paintMs += (int) (System.currentTimeMillis() - t0);
             }
         }
         if (fb != null && cursorVisible) {
-            drawCursor(g, ox + cx, oy + cy);
+            drawCursor(g, ox + cx - vx, oy + cy - vy);
         }
         if (status != null) {
             drawBanner(g, status);

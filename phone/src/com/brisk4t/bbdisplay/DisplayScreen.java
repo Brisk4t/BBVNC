@@ -10,17 +10,20 @@ import net.rim.device.api.ui.component.Menu;
 import net.rim.device.api.ui.container.FullScreen;
 
 /**
- * Full-screen view of the ESP32 display. The ESP32 picks the trackpad mode:
- * pointer (a cursor, click = touch) or encoder (roll = focus next/previous,
- * click = enter). Typed characters are sent as keys; Alt + trackpad sends
- * arrow keys in both modes. Back is sent as Esc, so leave with Menu, Disconnect.
+ * Full-screen view of the remote display: an ESP32 or a VNC server. The ESP32
+ * picks the trackpad mode: pointer (a cursor, click = touch) or encoder
+ * (roll = focus next/previous, click = enter); over VNC it is always a mouse.
+ * Typed characters are sent as keys; Alt + trackpad sends arrow keys. Over
+ * VNC, Shift + trackpad scrolls and Alt + click is a right click. Back is sent
+ * as Esc, so leave with Menu, Disconnect.
  */
 final class DisplayScreen extends FullScreen implements Link.NavListener {
     private static final int MAX_ARROWS_PER_EVENT = 3;
 
     private final Settings settings;
     private final Frame frame = new Frame();
-    private final Link link;
+    private final Remote link;
+    private final VncLink vnc; // the same object as link over VNC, else null
     private final Pointer pointer = new Pointer();
     private final int[] step = new int[2];
     private boolean pressed;
@@ -38,15 +41,22 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
         }
     };
 
-    DisplayScreen(Settings settings) {
+    DisplayScreen(Settings settings, Connection c) {
         super(Screen.DEFAULT_MENU);
         this.settings = settings;
         add(frame);
         frame.setShowStats(settings.showStats);
-        link = new Link(settings.host, settings.port, frame, this);
-        link.keepAwake = settings.keepAwake;
+        if (c.type == Connection.VNC) {
+            vnc = new VncLink(c.host, c.port, c.password, frame);
+            link = vnc;
+        }
+        else {
+            vnc = null;
+            link = new Link(c.host, c.port, frame, this);
+        }
+        link.setKeepAwake(settings.keepAwake);
         pointer.setSpeed(settings.cursorSpeed);
-        link.pointer = pointer;
+        link.setPointer(pointer);
     }
 
     protected void onUiEngineAttached(boolean attached) {
@@ -120,6 +130,9 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
             arrows(dx, Proto.KEY_RIGHT, Proto.KEY_LEFT);
             arrows(dy, Proto.KEY_DOWN, Proto.KEY_UP);
         }
+        else if (vnc != null && (status & KeypadListener.STATUS_SHIFT) != 0) {
+            vnc.scroll(dx, dy); // like two-finger scrolling on a laptop touchpad
+        }
         else if (navMode == Proto.NAV_ENCODER) {
             link.sendNav(dx, dy, pressed);
         }
@@ -138,6 +151,9 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
     }
 
     protected boolean navigationClick(int status, int time) {
+        if (vnc != null && (status & KeypadListener.STATUS_ALT) != 0) {
+            vnc.setClickButton(Rfb.BUTTON_RIGHT);
+        }
         setPressed(true);
         return true;
     }
@@ -193,9 +209,34 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
 
     // ---- menu ------------------------------------------------------------
 
+    // Groups 0x10000 apart get a separator: remote input, view, tests, leaving
     protected void makeMenu(Menu menu, int instance) {
+        if (vnc != null) {
+            // The phone has no second button, F keys or Ctrl
+            menu.add(new MenuItem("Right click", 0x10, 0x10) {
+                public void run() {
+                    vnc.rightClick();
+                }
+            });
+            menu.add(new MenuItem("Function key...", 0x20, 0x20) {
+                public void run() {
+                    UiApplication.getUiApplication().pushScreen(new FKeyPopup(vnc));
+                }
+            });
+            menu.add(new MenuItem("Ctrl + next key", 0x30, 0x30) {
+                public void run() {
+                    vnc.ctrlNextKey();
+                }
+            });
+        }
+        menu.add(new MenuItem("Send Tab", 0x40, 0x40) {
+            public void run() {
+                tapKey(Proto.KEY_NEXT);
+            }
+        });
+
         if (navMode == Proto.NAV_POINTER) {
-            menu.add(new MenuItem("Cursor speed...", 10, 10) {
+            menu.add(new MenuItem("Cursor speed...", 0x10010, 0x10010) {
                 public void run() {
                     UiApplication.getUiApplication().pushScreen(new SpeedPopup(settings.cursorSpeed,
                                                                                new SpeedPopup.Listener() {
@@ -208,26 +249,30 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
                 }
             });
         }
-        menu.add(new MenuItem(settings.showStats ? "Hide statistics" : "Show statistics", 20, 20) {
+        menu.add(new MenuItem(settings.showStats ? "Hide statistics" : "Show statistics", 0x10020, 0x10020) {
             public void run() {
                 settings.showStats = !settings.showStats;
                 frame.setShowStats(settings.showStats);
                 settings.save();
             }
         });
-        menu.add(new MenuItem(settings.keepAwake ? "Let Wi-Fi doze (saves battery)" : "Keep Wi-Fi awake (faster)", 25, 25) {
+        menu.add(new MenuItem(settings.keepAwake ? "Let Wi-Fi doze (saves battery)" : "Keep Wi-Fi awake (faster)",
+                              0x10030, 0x10030) {
             public void run() {
                 settings.keepAwake = !settings.keepAwake;
-                link.keepAwake = settings.keepAwake;
+                link.setKeepAwake(settings.keepAwake);
                 settings.save();
             }
         });
-        menu.add(new MenuItem("Test link speed", 26, 26) {
-            public void run() {
-                link.startSpeedTest();
-            }
-        });
-        menu.add(new MenuItem("Test drawing speed", 27, 27) {
+
+        if (vnc == null) {
+            menu.add(new MenuItem("Test link speed", 0x20010, 0x20010) {
+                public void run() {
+                    ((Link) link).startSpeedTest(); // the ESP32 has a filler message for this; VNC doesn't
+                }
+            });
+        }
+        menu.add(new MenuItem("Test drawing speed", 0x20020, 0x20020) {
             public void run() {
                 link.showResult("Testing drawing speed...");
                 new Thread() {
@@ -237,12 +282,13 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
                 }.start();
             }
         });
-        menu.add(new MenuItem("Send Tab", 30, 30) {
+
+        menu.add(new MenuItem("Help", 0x30010, 0x30010) {
             public void run() {
-                tapKey(Proto.KEY_NEXT);
+                UiApplication.getUiApplication().pushScreen(new HelpScreen());
             }
         });
-        menu.add(new MenuItem("Disconnect", 100, 100) {
+        menu.add(new MenuItem("Disconnect", 0x30020, 0x30020) {
             public void run() {
                 close();
             }

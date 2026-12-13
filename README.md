@@ -6,6 +6,8 @@ running LVGL, over Wi-Fi.
 On the ESP32 it is an ordinary `esp_lcd` display plus an `esp_lcd_touch`
 controller, so `esp_lvgl_port` and existing LVGL apps run on it unchanged.
 On the phone, the **BB Display** app shows the screen and sends input back.
+The same app is also a VNC viewer, so any computer running a VNC server
+can use the phone as a small wireless screen (see [VNC](#vnc)).
 
 ```
 ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / TCP ══▶ BB Display (9780)
@@ -142,8 +144,11 @@ to the SD card and open the `.jad` from Media → Explore. Close BB Display
 completely first, or the phone may need a reboot to finish the update.
 
 1. Join the ESP32's Wi-Fi network on the phone.
-2. Open **BB Display**, check the address (`192.168.4.1` in access point
-   mode) and press **Connect**.
+2. Open **BB Display**. The start screen lists saved connections, most
+   recently used first; click one to connect. A new install has *ESP32
+   display* at `192.168.4.1:7070` (access point mode). The menu adds, edits
+   and deletes connections, and opens *Settings* (cursor speed, keep Wi-Fi
+   awake, statistics) and *Help* (the controls).
 3. The screen appears. Menu → *Show statistics* shows KiB/s, frames/s and
    round-trip time, the milliseconds per second the phone spends decoding
    tiles and painting (near 1000 means the phone is the bottleneck), the
@@ -152,7 +157,7 @@ completely first, or the phone may need a reboot to finish the update.
 
 The cursor behaves like a laptop touchpad: movement keeps fractions of a
 pixel, and the speed-based acceleration is smooth and capped. It builds on
-the phone's own trackpad sensitivity setting. *Cursor speed* (a slider, on the connect screen and in
+the phone's own trackpad sensitivity setting. *Cursor speed* (a slider, in Settings and in
 the menu while the cursor is shown) sets the base speed.
 
 The phone reconnects by itself when the ESP32 reboots.
@@ -163,6 +168,31 @@ JDE 6.0, plus a JDK 6–8):
 ```bash
 JDE_HOME=/path/to/jde JAVA_HOME=/path/to/jdk8 phone/build.sh
 ```
+
+## VNC
+
+Menu → *Add connection*, type *VNC server*, then the computer's address,
+port (5900 + display number) and, if the server asks for one, its VNC
+password. The phone speaks RFB 3.3/3.7/3.8 with security type
+*None* or *VNC password*, and the Raw, CopyRect, RRE and Hextile encodings
+in 16-bit colour. Servers that insist on TLS, VeNCrypt or vendor encryption
+must be set to allow one of those two (on a network you trust).
+
+- **Screen size:** a 480x360 remote screen fits exactly. A larger one is
+  shown 480x360 at a time and the view follows the cursor; very large
+  desktops may not fit in the phone's memory.
+- **Trackpad:** a mouse, with the touchpad-style cursor. Click = left button,
+  Alt + click = right button, Shift + trackpad = scroll wheel, Alt +
+  trackpad = arrow keys. Menu → *Right click*, *Ctrl + next key* and
+  *Function key...* (F1–F12) cover the missing buttons and keys. Back is Esc.
+- **Quick start:** with TigerVNC installed and a password set (`vncpasswd`),
+  run `tools/phone-display.sh` on the computer. On an X11 desktop it adds
+  a 480x360 monitor beside your screen and shares just that monitor;
+  otherwise it starts a separate 480x360 desktop. `--help` lists options.
+- **Servers:** a virtual 480x360 screen is the best fit, e.g. TigerVNC
+  `Xvnc :1 -geometry 480x360 -SecurityTypes VncAuth -PasswordFile ~/.vnc/passwd`
+  (scrolling arrives as CopyRect, which is cheap). `x11vnc` and `wayvnc`
+  share an existing desktop.
 
 **Signing:** RIM's signing service is gone, so the app uses only APIs that
 need no signature. The build fails if `rapc` reports that a signature is
@@ -178,4 +208,7 @@ test/run.sh
 
 This runs the C tile codec under ASan/UBSan (round trips, run-length
 boundaries, overflow guard, compression of flat areas), then decodes the C
-encoder's output with the phone's Java decoder.
+encoder's output with the phone's Java decoder, then checks the VNC client's
+DES. With `VNC_TEST=host:port[:password]` it also runs the phone's VNC
+protocol code against that server: the screen fetched with Raw, Hextile and
+RRE, in both byte orders, must decode to the same pixels.

@@ -16,7 +16,7 @@ import net.rim.device.api.system.Alert;
  * stream into the Frame, and sends input. Runs on its own thread; the send
  * methods may be called from any thread.
  */
-final class Link implements Runnable {
+final class Link implements Runnable, Remote {
     private static final long RX_TIMEOUT_MS = 8000; // the ESP32 pings every 2 s
     private static final int MAX_MESSAGE = 4 * 1024 * 1024;
 
@@ -26,7 +26,7 @@ final class Link implements Runnable {
     private final NavListener navListener;
     private volatile int navMode = Proto.NAV_POINTER;
     private volatile boolean stopped;
-    volatile Pointer pointer; // cursor diagnostics for the statistics line, set by DisplayScreen
+    private volatile Pointer pointer; // cursor diagnostics for the statistics line
     private Timer timer;
 
     private final Object outLock = new Object();
@@ -42,7 +42,7 @@ final class Link implements Runnable {
     private volatile int bytes;
     private volatile int syncs;
     private volatile int tileMs; // time spent decoding and storing tiles, per stats tick
-    volatile boolean keepAwake;
+    private volatile boolean keepAwake;
     private static final int SPEEDTEST_BYTES = 512 * 1024;
     private volatile int fillLeft;   // speed test bytes still expected
     private volatile long fillStart;
@@ -70,7 +70,15 @@ final class Link implements Runnable {
         this.navListener = navListener;
     }
 
-    void start() {
+    public void setKeepAwake(boolean on) {
+        keepAwake = on;
+    }
+
+    public void setPointer(Pointer p) {
+        pointer = p;
+    }
+
+    public void start() {
         new Thread(this).start();
         timer = new Timer();
         timer.schedule(new TimerTask() {
@@ -88,7 +96,7 @@ final class Link implements Runnable {
         }, KEEP_AWAKE_MS, KEEP_AWAKE_MS);
     }
 
-    void stop() {
+    public void stop() {
         stopped = true;
         if (timer != null) {
             timer.cancel();
@@ -334,12 +342,12 @@ final class Link implements Runnable {
 
     // ---- sending ---------------------------------------------------------
 
-    void sendPointer(int x, int y, boolean pressed) {
+    public void sendPointer(int x, int y, boolean pressed) {
         send(Proto.POINTER, new byte[] {(byte) (x >> 8), (byte) x, (byte) (y >> 8), (byte) y, (byte) (pressed ? 1 : 0)});
     }
 
     /** Encoder mode: raw trackpad movement and whether it is held down. */
-    void sendNav(int dx, int dy, boolean pressed) {
+    public void sendNav(int dx, int dy, boolean pressed) {
         dx = Math.max(-32768, Math.min(32767, dx));
         dy = Math.max(-32768, Math.min(32767, dy));
         send(Proto.NAV, new byte[] {(byte) (dx >> 8), (byte) dx, (byte) (dy >> 8), (byte) dy,
@@ -359,7 +367,7 @@ final class Link implements Runnable {
     }
 
     /** Shows a test result in the banner for a few seconds. */
-    void showResult(String text) {
+    public void showResult(String text) {
         resultUntil = System.currentTimeMillis() + 6000;
         frame.setStatus(text);
     }
@@ -371,7 +379,7 @@ final class Link implements Runnable {
         }
     }
 
-    void sendKey(int code, boolean pressed) {
+    public void sendKey(int code, boolean pressed) {
         send(Proto.KEY, new byte[] {(byte) (code >> 24), (byte) (code >> 16), (byte) (code >> 8), (byte) code,
                                     (byte) (pressed ? 1 : 0)});
     }

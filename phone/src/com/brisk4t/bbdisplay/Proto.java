@@ -52,6 +52,9 @@ final class Proto {
     static final int KEY_BACKSPACE = 8;
     static final int KEY_ENTER = 10;
     static final int KEY_NEXT = 9;
+    static final int KEY_PREV = 11;
+    static final int KEY_HOME = 2;
+    static final int KEY_END = 3;
 
     private Proto() {
     }

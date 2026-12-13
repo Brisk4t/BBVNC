@@ -15,3 +15,13 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbdisplay/Rle.java" "$root/phone/src/com/brisk4t/bbdisplay/Pack.java" \
       "$here/RleTest.java"
 java -cp "$out/classes" com.brisk4t.bbdisplay.RleTest "$out/vectors.bin"
+
+# The VNC client's DES; with VNC_TEST=host:port[:password] also its protocol
+# code against that server (e.g. TigerVNC's Xvnc), which must be running
+javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbdisplay/Des.java" "$root/phone/src/com/brisk4t/bbdisplay/Rfb.java" \
+      "$here/VncTest.java"
+java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest des
+if [ -n "${VNC_TEST:-}" ]; then
+    IFS=: read -r vhost vport vpass <<< "$VNC_TEST"
+    java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest "$vhost" "$vport" "${vpass:-}"
+fi
