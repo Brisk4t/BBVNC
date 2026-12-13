@@ -1,0 +1,18 @@
+Manifest-Version: 1.0
+MIDlet-Version: 0.5.6
+MIDlet-Jar-Size: 56106
+MicroEdition-Configuration: CLDC-1.1
+MIDlet-Jar-URL: BBDisplay.jar
+RIM-COD-Module-Dependencies: net_rim_cldc
+RIM-MIDlet-Flags-1: 0
+RIM-COD-Module-Name: BBDisplay
+MIDlet-Name: BBDisplay
+RIM-COD-Size: 22312
+RIM-COD-Creation-Time: 1797181616
+RIM-MIDlet-Position-1: 0
+MIDlet-1: BB Display,icon.png,
+RIM-COD-URL: BBDisplay.cod
+MIDlet-Description: Display, trackpad and keyboard for an ESP32 running LVGL
+RIM-COD-SHA1: 37 53 51 1f 0b 28 24 20 c9 77 78 8e 89 f8 fc 17 92 28 ea 44
+MicroEdition-Profile: MIDP-2.0
+MIDlet-Vendor: Brisk4t
