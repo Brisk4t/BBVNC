@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 import net.rim.device.api.ui.Font;
 import net.rim.device.api.ui.component.LabelField;
@@ -25,7 +25,7 @@ final class HelpScreen extends MainScreen {
                 + "or vendor logins. A screen bigger than the phone's scrolls to follow the cursor. The clipboard "
                 + "is shared both ways (plain text).\n"
                 + "Easiest: install TigerVNC, set a password with vncpasswd, then run tools/phone-display.sh from "
-                + "the LVGL_9780 project. It makes a screen the phone's size (480x360): an extra monitor beside "
+                + "the BBVNC project. It makes a screen the phone's size (480x360): an extra monitor beside "
                 + "an X11 desktop, or a desktop of its own. Connect to the computer's address on port 5900.");
     }
 

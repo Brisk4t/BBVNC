@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 /**
  * Decoder for BB9780_ENC_RLE tiles: PackBits on 16-bit pixels.

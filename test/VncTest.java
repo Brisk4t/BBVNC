@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;

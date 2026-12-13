@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds BBDisplay.cod with RIM's rapc compiler from a BlackBerry Java SDK.
+# Builds BBVNC.cod with RIM's rapc compiler from a BlackBerry Java SDK.
 #
 #   JDE_HOME=/path/to/jde JAVA_HOME=/path/to/jdk8 ./build.sh
 #
@@ -13,8 +13,8 @@
 # one. Without PREVERIFY_DIR the build passes -nopreverified, which skips that
 # step. Set PREVERIFY_DIR to a folder holding a preverify binary to use it.
 #
-# Output goes to deliverables/: Java/BBDisplay.cod (+ .jad, .jar, .csl, .cso)
-# and BBDisplay.alx for Desktop Manager. No signing step: the build fails if
+# Output goes to deliverables/: Java/BBVNC.cod (+ .jad, .jar, .csl, .cso)
+# and BBVNC.alx for Desktop Manager. No signing step: the build fails if
 # rapc reports that the module needs a RIM signature (see the .csl check).
 set -euo pipefail
 
@@ -30,7 +30,7 @@ done
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 cp -r "$here/src" "$stage/src"
-cp "$here/res/icon.png" "$here/BBDisplay.rapc" "$stage/"
+cp "$here/res/icon.png" "$here/BBVNC.rapc" "$stage/"
 
 out="$here/deliverables"
 mkdir -p "$out/Java"
@@ -51,23 +51,23 @@ fi
 cd "$stage"
 java -jar "$rapc" -quiet "${preverify[@]}" \
      import="$api" \
-     codename=BBDisplay \
-     BBDisplay.rapc icon.png $(find src -name '*.java')
+     codename=BBVNC \
+     BBVNC.rapc icon.png $(find src -name '*.java')
 
 # rapc lists the RIM signatures a module needs in a .csl file. Unsigned modules
 # that need one fail to link on the device, and RIM's signing service no
 # longer exists, so treat any .csl as a build error.
-if [ -s BBDisplay.csl ]; then
+if [ -s BBVNC.csl ]; then
     echo "error: this build needs RIM code signing and would not run on the phone:" >&2
-    sed 's/^/  /' BBDisplay.csl >&2
+    sed 's/^/  /' BBVNC.csl >&2
     echo "Typical causes: Display.getWidth(), BrowserField, PersistentStore, Backlight (README, 'Signing')." >&2
     exit 1
 fi
 
-rm -f "$out/Java/BBDisplay.csl"
-mv BBDisplay.cod "$out/Java/"
+rm -f "$out/Java/BBVNC.csl"
+mv BBVNC.cod "$out/Java/"
 for ext in jad jar cso debug; do
-    [ -f "BBDisplay.$ext" ] && mv "BBDisplay.$ext" "$out/Java/"
+    [ -f "BBVNC.$ext" ] && mv "BBVNC.$ext" "$out/Java/"
 done
-cp "$here/BBDisplay.alx" "$out/"
-echo "Built $out/Java/BBDisplay.cod"
+cp "$here/BBVNC.alx" "$out/"
+echo "Built $out/Java/BBVNC.cod"

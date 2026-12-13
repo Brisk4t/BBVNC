@@ -1,5 +1,5 @@
 // What the ESP32 speaks: VNC (RFB 3.3, 3.7 and 3.8, RFC 6143), so any VNC
-// viewer can connect, plus private extensions the BBDisplay phone app asks
+// viewer can connect, plus private extensions the BBVNC phone app asks
 // for. Full description: docs/protocol.md.
 //
 // Extensions are negotiated the usual RFB way: the client lists a private

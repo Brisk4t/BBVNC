@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 import net.rim.device.api.system.WLANInfo;
 import net.rim.device.api.ui.Field;
@@ -22,7 +22,7 @@ final class HomeScreen extends MainScreen {
     private final VerticalFieldManager list = new VerticalFieldManager();
 
     HomeScreen() {
-        setTitle("BB Display");
+        setTitle("BBVNC");
         wifi.setFont(wifi.getFont().derive(Font.PLAIN, wifi.getFont().getHeight() * 4 / 5));
         add(wifi);
         add(new SeparatorField());

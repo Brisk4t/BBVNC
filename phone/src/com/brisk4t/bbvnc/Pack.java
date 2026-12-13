@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 /**
  * Decoder for BB9780_ENC_PACK tiles. u8 P, then P palette colours (2 bytes

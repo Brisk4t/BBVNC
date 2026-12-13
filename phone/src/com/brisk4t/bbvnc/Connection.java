@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 /** One saved VNC server to connect to: an ESP32 display or a computer. */
 final class Connection {

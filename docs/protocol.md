@@ -1,14 +1,14 @@
 # BB9780 protocol: VNC plus extensions
 
 The ESP32 is a VNC server (RFB 3.3, 3.7 and 3.8, [RFC 6143](https://www.rfc-editor.org/rfc/rfc6143)),
-port 5900 by default. Any VNC viewer can connect; the BBDisplay phone app is
+port 5900 by default. Any VNC viewer can connect; the BBVNC phone app is
 one. On top of standard VNC, the phone asks for a few private extensions,
 negotiated the usual way: the viewer lists a private encoding or
 pseudo-encoding in SetEncodings, and the server uses it only then. Plain
 viewers never see them.
 
 Constants live in `components/esp_lcd_bb9780/include/bb9780_protocol.h`
-and `phone/src/com/brisk4t/bbdisplay/Rfb.java`; keep them in step.
+and `phone/src/com/brisk4t/bbvnc/Rfb.java`; keep them in step.
 
 ## What the ESP32 does with standard VNC
 

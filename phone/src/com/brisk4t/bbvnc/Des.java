@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 /**
  * DES encryption of single 8-byte blocks, for VNC password authentication

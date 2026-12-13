@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A screen for the BB Display phone app, the phone's size (480x360), over VNC.
+# A screen for the BBVNC phone app, the phone's size (480x360), over VNC.
 #
 # On an X11 desktop it adds a 480x360 monitor to the right of the screen and
 # shares only that monitor (TigerVNC's x0vncserver): drag windows onto it.

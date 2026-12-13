@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -15,7 +15,7 @@ import javax.microedition.rms.RecordStore;
  * spoke their own protocol on port 7070 before 0.8.0; now VNC on 5900.
  */
 final class Settings {
-    private static final String STORE = "BBDisplay";
+    private static final String STORE = "BBVNC";
     private static final int MAGIC = 0x42424432; // "BBD2"; the old record started with a short string length
     private static final int OLD_ESP32 = 0;      // connection type before 0.8.0
     private static final int OLD_ESP32_PORT = 7070;

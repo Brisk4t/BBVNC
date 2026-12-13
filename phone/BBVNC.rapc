@@ -1,11 +1,11 @@
-MIDlet-Name: BBDisplay
+MIDlet-Name: BBVNC
 MIDlet-Version: 0.9.0
 MIDlet-Vendor: Brisk4t
-MIDlet-Description: Display, trackpad and keyboard for an ESP32 running LVGL
-MIDlet-Jar-URL: BBDisplay.jar
+MIDlet-Description: VNC viewer for computers and ESP32 displays
+MIDlet-Jar-URL: BBVNC.jar
 MIDlet-Jar-Size: 0
 MicroEdition-Profile: MIDP-2.0
 MicroEdition-Configuration: CLDC-1.1
-MIDlet-1: BB Display,icon.png,
+MIDlet-1: BBVNC,icon.png,
 RIM-MIDlet-Flags-1: 0
 RIM-MIDlet-Position-1: 0

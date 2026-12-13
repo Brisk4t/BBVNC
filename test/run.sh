@@ -12,9 +12,9 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
    -o "$out/test_codec" "$here/test_codec.c" "$root/components/esp_lcd_bb9780/src/bb9780_codec.c"
 "$out/test_codec" "$out/vectors.bin"
 
-javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbdisplay/Rle.java" "$root/phone/src/com/brisk4t/bbdisplay/Pack.java" \
+javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbvnc/Rle.java" "$root/phone/src/com/brisk4t/bbvnc/Pack.java" \
       "$here/RleTest.java"
-java -cp "$out/classes" com.brisk4t.bbdisplay.RleTest "$out/vectors.bin"
+java -cp "$out/classes" com.brisk4t.bbvnc.RleTest "$out/vectors.bin"
 
 # The ESP32's VNC helpers (DES, pixel formats, Hextile), then its updates
 # decoded by the phone's VNC client
@@ -26,13 +26,13 @@ cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 
 # The VNC client's DES and zlib decoder; with VNC_TEST=host:port[:password] also its protocol
 # code against that server (e.g. TigerVNC's Xvnc), which must be running
-javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbdisplay/Des.java" "$root/phone/src/com/brisk4t/bbdisplay/Rfb.java" \
-      "$root/phone/src/com/brisk4t/bbdisplay/Pack.java" "$root/phone/src/com/brisk4t/bbdisplay/Inflate.java" \
+javac -d "$out/classes" "$root/phone/src/com/brisk4t/bbvnc/Des.java" "$root/phone/src/com/brisk4t/bbvnc/Rfb.java" \
+      "$root/phone/src/com/brisk4t/bbvnc/Pack.java" "$root/phone/src/com/brisk4t/bbvnc/Inflate.java" \
       "$here/VncTest.java"
-java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest des
-java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest inflate
-java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest stream "$out/updates.bin"
+java -cp "$out/classes" com.brisk4t.bbvnc.VncTest des
+java -cp "$out/classes" com.brisk4t.bbvnc.VncTest inflate
+java -cp "$out/classes" com.brisk4t.bbvnc.VncTest stream "$out/updates.bin"
 if [ -n "${VNC_TEST:-}" ]; then
     IFS=: read -r vhost vport vpass <<< "$VNC_TEST"
-    java -cp "$out/classes" com.brisk4t.bbdisplay.VncTest "$vhost" "$vport" "${vpass:-}"
+    java -cp "$out/classes" com.brisk4t.bbvnc.VncTest "$vhost" "$vport" "${vpass:-}"
 fi

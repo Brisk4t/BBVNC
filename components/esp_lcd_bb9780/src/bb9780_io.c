@@ -1,6 +1,6 @@
 // BB9780 panel IO: an emulated MIPI-DCS display controller whose framebuffer
 // is served over VNC (RFB 3.3/3.7/3.8). Any VNC viewer can connect; the
-// BBDisplay phone app also asks for the private extensions in
+// BBVNC phone app also asks for the private extensions in
 // bb9780_protocol.h (pack tiles, trackpad modes, vibrate, pings).
 //
 // Tasks:

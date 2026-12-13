@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 /** Key codes and trackpad modes shared with the ESP32 (bb9780_protocol.h). */
 final class Proto {

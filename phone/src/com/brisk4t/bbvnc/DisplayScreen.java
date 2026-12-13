@@ -1,4 +1,4 @@
-package com.brisk4t.bbdisplay;
+package com.brisk4t.bbvnc;
 
 import net.rim.device.api.system.Characters;
 import net.rim.device.api.system.KeypadListener;

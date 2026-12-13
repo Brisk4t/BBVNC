@@ -1,13 +1,13 @@
 <loader version="1.0">
-  <application id="BBDisplay">
-    <name>BB Display</name>
-    <description>Display, trackpad and keyboard for an ESP32 running LVGL</description>
+  <application id="BBVNC">
+    <name>BBVNC</name>
+    <description>VNC viewer for computers and ESP32 displays</description>
     <version>0.9.0</version>
     <vendor>Brisk4t</vendor>
     <copyright></copyright>
     <fileset Java="1.0">
       <directory></directory>
-      <files>BBDisplay.cod</files>
+      <files>BBVNC.cod</files>
     </fileset>
   </application>
 </loader>

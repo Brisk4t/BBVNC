@@ -1,5 +1,5 @@
 version: "0.1.0"
-description: "esp_lcd panel, touch and keyboard driver for a BlackBerry Bold 9780 used as a Wi-Fi display (BBDisplay app)"
+description: "esp_lcd panel, touch and keyboard driver for a BlackBerry Bold 9780 used as a Wi-Fi display (BBVNC app)"
 dependencies:
   idf: ">=6.1"
   espressif/esp_lcd_touch:

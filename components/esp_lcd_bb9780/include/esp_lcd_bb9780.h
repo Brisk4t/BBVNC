@@ -1,6 +1,6 @@
 // esp_lcd driver that serves an LVGL (or any esp_lcd) display over VNC, made
 // for a BlackBerry Bold 9780 as display, trackpad and keyboard over Wi-Fi
-// (phone app: BBDisplay). Any VNC viewer can connect too.
+// (phone app: BBVNC). Any VNC viewer can connect too.
 //
 // It plugs into esp_lcd like any SPI panel:
 //   - esp_lcd_new_panel_io_bb9780() is the "bus": a VNC server (RFB 3.3-3.8,

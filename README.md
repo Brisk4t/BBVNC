@@ -1,19 +1,25 @@
-# LVGL_9780
+# BBVNC
 
-A BlackBerry Bold 9780 as the display, trackpad and keyboard of an ESP32
-running LVGL, over Wi-Fi.
+A VNC viewer for the BlackBerry Bold 9780 (BlackBerry OS 6), and an ESP32
+driver that turns the phone into the display, trackpad and keyboard of an
+ESP32 running LVGL.
 
-On the ESP32 it is an ordinary `esp_lcd` display plus an `esp_lcd_touch`
-controller, so `esp_lvgl_port` and existing LVGL apps run on it unchanged.
-Underneath, the driver is a VNC server: the phone's **BB Display** app is a
-VNC viewer that shows the screen and sends input back, and any other VNC
-viewer can connect too. The phone app asks for a few private extensions
-(compressed tiles, trackpad modes, vibrate). Because it is plain VNC, the
-same app also turns the phone into a small wireless screen for any computer
-(see [VNC](#vnc)).
+- **Computers:** BBVNC connects to any VNC server that allows a plain VNC
+  password or none, with Tight (and JPEG), ZRLE and the other common
+  encodings, and shares the clipboard. `tools/phone-display.sh` gives a
+  computer a screen the phone's size.
+- **ESP32:** the `esp_lcd_bb9780` component is an ordinary `esp_lcd` display
+  plus an `esp_lcd_touch` controller, so `esp_lvgl_port` and existing LVGL
+  apps run on it unchanged. Underneath it is a VNC server: BBVNC shows the
+  screen and sends input back, with a few private extensions (compressed
+  tiles, trackpad modes, vibrate), and any other VNC viewer can connect too.
+  [`examples/lvgl_demo`](examples/lvgl_demo) is a complete project, with its
+  limits listed.
 
 ```
-ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / VNC ══▶ BB Display (9780)
+computer (any VNC server) ═════════ Wi-Fi / VNC ═════════▶ BBVNC (9780)
+
+ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / VNC ══▶ BBVNC (9780)
                 ◀─touch/keys──  (VNC server)               ◀══ trackpad, keyboard
                                      ║
                                      ╚══════ VNC ═══════▶ any VNC viewer
@@ -25,8 +31,8 @@ ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / VNC ══�
 |---|---|
 | `components/esp_lcd_bb9780` | Panel IO (VNC server + emulated display controller), panel and touch drivers, key events |
 | `components/bb9780_lvgl` | LVGL keypad (keyboard) and encoder (trackpad focus navigation) input devices |
-| `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + a dark home screen built for the trackpad |
-| `phone` | BB Display, the BlackBerry OS 6 app (Java, unsigned) |
+| `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + a dark home screen built for the trackpad ([its README](examples/lvgl_demo/README.md)) |
+| `phone` | BBVNC, the BlackBerry OS 6 app (Java, unsigned) |
 | `test` | Host tests: tile codec and VNC encoders (C), the phone's decoders against them (Java) |
 | `tools/phone-display.sh` | Gives a computer a 480x360 VNC screen for the phone |
 | `docs/protocol.md` | What the VNC server does, and the phone's extensions |
@@ -124,38 +130,26 @@ has Bluetooth LE and the 9780 only has Classic.
 
 ## Example
 
-```bash
-. ~/.espressif/tools/activate_idf_v6.1.sh
-cd examples/lvgl_demo
-idf.py set-target esp32s3 build flash monitor
-```
-
-It starts a Wi-Fi access point **BB9780-LVGL** (password `blackberry`), a
-VNC server on port 5900 (no VNC password unless set in menuconfig) and
-shows a dark home screen: a grid of app tiles that the trackpad moves through
-in keys mode, a status bar with the link's round-trip time, and placeholder
-app pages (encoder mode) that the Back key leaves. The last tile switches the
-trackpad between focus navigation and the cursor. `idf.py menuconfig` →
-*BB9780 demo* switches to joining an existing network, changes the network
-name and password, sets a VNC password, picks the starting trackpad mode, or swaps in LVGL's
-widgets demo (its on-screen keyboard hidden, a corner button to switch
-trackpad modes) or a test screen covering typing, vibrate, tone, an animation
-and live link statistics.
-
-`sdkconfig.defaults` assumes octal PSRAM (N8R8/N16R8 modules); for quad
-PSRAM, set `CONFIG_SPIRAM_MODE_QUAD`.
+[`examples/lvgl_demo`](examples/lvgl_demo/README.md) runs LVGL on the
+driver with a Wi-Fi access point, a home screen built for the trackpad and
+menuconfig options for the network, VNC password and UI. Its README covers
+building it and what to expect: frame rate, bandwidth, latency, memory and
+input limits.
 
 ## Phone app
 
-Install: download `BBDisplay.jad` and `BBDisplay.cod` from the
-[latest release](https://github.com/Brisk4t/LVGL_9780/releases/latest)
+Install: download `BBVNC.jad` and `BBVNC.cod` from the
+[latest release](https://github.com/Brisk4t/BBVNC/releases/latest)
 (prebuilt, unsigned; a fresh build lands in `phone/deliverables/Java/`). Open
 the `.jad` from the phone's browser (serve both files over HTTP), or copy both
-to the SD card and open the `.jad` from Media → Explore. Close BB Display
-completely first, or the phone may need a reboot to finish the update.
+to the SD card and open the `.jad` from Media → Explore. Close BBVNC
+completely first when updating, or the phone may need a reboot to finish.
+BBVNC replaces the app's earlier name, *BB Display* (up to 0.8): it installs
+alongside it, starts with no saved connections, and the old app can be
+deleted.
 
-1. Join the ESP32's Wi-Fi network on the phone.
-2. Open **BB Display**. The start screen lists saved connections, most
+1. Join the computer's or the ESP32's Wi-Fi network on the phone.
+2. Open **BBVNC**. The start screen lists saved connections, most
    recently used first; click one to connect. A new install has *ESP32
    display* at `192.168.4.1:5900` (access point mode). The menu adds, edits
    and deletes connections, and opens *Settings* (cursor speed, keep Wi-Fi
@@ -171,7 +165,7 @@ pixel, and the speed-based acceleration is smooth and capped. It builds on
 the phone's own trackpad sensitivity setting. *Cursor speed* (a slider, in Settings and in
 the menu while the cursor is shown) sets the base speed.
 
-The phone reconnects by itself when the ESP32 reboots.
+The phone reconnects by itself when the link drops or the ESP32 reboots.
 
 Build (needs RIM's `rapc.jar` and `net_rim_api.jar` from the BlackBerry
 JDE 6.0, plus a JDK 6–8):
@@ -180,7 +174,7 @@ JDE 6.0, plus a JDK 6–8):
 JDE_HOME=/path/to/jde JAVA_HOME=/path/to/jdk8 phone/build.sh
 ```
 
-## VNC
+## Computers
 
 Menu → *Add connection*, then the computer's address, port (5900 + display
 number) and, if the server asks for one, its VNC password. The phone speaks
