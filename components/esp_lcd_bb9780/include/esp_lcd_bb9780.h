@@ -6,13 +6,17 @@
 //     connects to. It emulates a MIPI-DCS controller (CASET/RASET/RAMWR,
 //     MADCTL, INVON...) with a framebuffer, and streams changed areas.
 //   - esp_lcd_new_panel_bb9780() is the panel driver on top of it.
-//   - The trackpad works in one of two modes, chosen here and sent to the
-//     phone (esp_lcd_bb9780_set_nav_mode()):
+//   - The trackpad works in one of three modes, chosen here
+//     (esp_lcd_bb9780_set_nav_mode()):
 //       pointer: the phone draws a cursor; esp_lcd_touch_new_bb9780() reports
 //                it as a touch point, a trackpad click is a touch.
 //       encoder: no cursor; esp_lcd_bb9780_read_encoder() reports trackpad
 //                rolls as encoder steps and the click as its button (the
 //                bb9780_lvgl component makes it an LVGL encoder).
+//       keys:    no cursor; rolls become arrow keys and the click Enter, in
+//                esp_lcd_bb9780_read_key(): for grids, where up/down and
+//                left/right mean different things. The phone sees encoder
+//                mode; only the ESP32 side differs.
 //   - esp_lcd_bb9780_read_key() returns keyboard events; the bb9780_lvgl
 //     component turns them into an LVGL keypad input device.
 //
@@ -49,7 +53,7 @@ typedef struct {
     int task_priority;   // server and sender tasks
     int task_core;       // core to pin both tasks to, or tskNO_AFFINITY
     uint32_t task_stack; // bytes, per task
-    uint8_t encoder_step; // trackpad units per encoder step (encoder mode); higher = less sensitive
+    uint8_t encoder_step; // trackpad units per encoder step or arrow key; higher = less sensitive
     esp_lcd_bb9780_connection_cb_t on_connection; // optional, runs on the server task
     void *user_ctx;
 } esp_lcd_panel_io_bb9780_config_t;
@@ -58,6 +62,7 @@ typedef struct {
 typedef enum {
     ESP_LCD_BB9780_NAV_POINTER = BB9780_NAV_MODE_POINTER,
     ESP_LCD_BB9780_NAV_ENCODER = BB9780_NAV_MODE_ENCODER,
+    ESP_LCD_BB9780_NAV_KEYS = 0x100, // ESP32-side only: the phone is told ENCODER
 } esp_lcd_bb9780_nav_mode_t;
 
 #define ESP_LCD_PANEL_IO_BB9780_DEFAULT_CONFIG()                                                                       \
@@ -81,7 +86,7 @@ typedef struct {
     uint32_t syncs_sent;  // batches of tiles ("frames") sent
     uint32_t rtt_ms;      // last ping round trip, 0 if unknown
     uint32_t frame_ms;    // last frame: SYNC sent to the phone's ACK (phone has it on screen), 0 if unknown
-    uint32_t nav_units;   // trackpad units received in encoder mode, all connections
+    uint32_t nav_units;   // trackpad units received in encoder and keys modes, all connections
     uint32_t moves_sent;  // scrolled areas moved on the phone instead of resent
 } esp_lcd_bb9780_stats_t;
 
@@ -104,17 +109,18 @@ esp_err_t esp_lcd_new_panel_bb9780(esp_lcd_panel_io_handle_t io, const esp_lcd_p
 esp_err_t esp_lcd_touch_new_bb9780(esp_lcd_panel_io_handle_t io, const esp_lcd_touch_config_t *config,
                                    esp_lcd_touch_handle_t *ret_touch);
 
-// Takes the next keyboard event, waiting up to `wait` ticks.
+// Takes the next keyboard event (and in keys mode, trackpad arrows and Enter),
+// waiting up to `wait` ticks.
 // Returns ESP_ERR_TIMEOUT if there is none.
 esp_err_t esp_lcd_bb9780_read_key(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_key_t *key, TickType_t wait);
 
 // Sets the trackpad mode, now and for every phone that connects later
 // (default: pointer). Does not block; the phone switches within ~10 ms.
-// Changing it releases any held touch or encoder button.
+// Changing it releases any held touch, encoder button or trackpad Enter.
 esp_err_t esp_lcd_bb9780_set_nav_mode(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_nav_mode_t mode);
 esp_lcd_bb9780_nav_mode_t esp_lcd_bb9780_get_nav_mode(esp_lcd_panel_io_handle_t io);
 
-// Trackpad units per encoder step (initially config->encoder_step); higher = less sensitive
+// Trackpad units per encoder step or arrow key (initially config->encoder_step); higher = less sensitive
 esp_err_t esp_lcd_bb9780_set_encoder_step(esp_lcd_panel_io_handle_t io, uint8_t units);
 
 // Encoder mode: takes the steps rolled since the last call (positive =

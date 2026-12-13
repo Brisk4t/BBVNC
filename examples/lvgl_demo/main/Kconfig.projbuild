@@ -33,9 +33,10 @@ menu "BB9780 demo"
         default DEMO_NAV_ENCODER
         help
             Encoder: the trackpad moves focus between widgets and clicks the
-            focused one, like the phone's own menus. Pointer: the phone shows
-            a cursor and a click is a touch. A button in the corner of the
-            screen switches between them at run time.
+            focused one, like the phone's own menus (the home screen uses
+            arrow keys for its grid instead). Pointer: the phone shows a
+            cursor and a click is a touch. A tile on the home screen, or a
+            button in the corner of the other UIs, switches at run time.
 
         config DEMO_NAV_ENCODER
             bool "Encoder (focus navigation)"
@@ -45,8 +46,10 @@ menu "BB9780 demo"
 
     choice DEMO_UI
         prompt "User interface"
-        default DEMO_UI_WIDGETS
+        default DEMO_UI_HOME
 
+        config DEMO_UI_HOME
+            bool "Home screen (app grid for the trackpad, dark)"
         config DEMO_UI_WIDGETS
             bool "LVGL widgets demo (unmodified)"
             select LV_USE_DEMO_WIDGETS

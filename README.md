@@ -18,7 +18,7 @@ ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / TCP ══�
 |---|---|
 | `components/esp_lcd_bb9780` | Panel IO (TCP server + emulated display controller), panel and touch drivers, key events |
 | `components/bb9780_lvgl` | LVGL keypad (keyboard) and encoder (trackpad focus navigation) input devices |
-| `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + LVGL widgets demo, with a trackpad-mode button |
+| `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + a dark home screen built for the trackpad |
 | `phone` | BB Display, the BlackBerry OS 6 app (Java, unsigned) |
 | `test` | Host tests: tile codec (C) and the phone's decoder against it (Java) |
 | `docs/protocol.md` | Wire protocol |
@@ -81,7 +81,7 @@ What maps to what:
   `invert_color`, `set_gap`, `disp_on_off` and `disp_sleep` behave as on a
   MIPI-DCS panel. `set_brightness` isn't supported: the phone's backlight API
   needs a RIM signature.
-- **Trackpad:** two modes, both LVGL input devices; the ESP32 chooses with
+- **Trackpad:** three modes, each an LVGL input device; the ESP32 chooses with
   `esp_lcd_bb9780_set_nav_mode()` (or `bb9780_lvgl_set_nav_mode()`, which
   also focuses a first widget) and the phone follows, also at run time.
   - *Pointer* (default): moves a cursor drawn on the phone. A click is a touch
@@ -91,8 +91,14 @@ What maps to what:
     a click presses it; in sliders, rollers etc. click to edit, roll to change,
     click again to finish. It feels like the phone's own menus, but only
     reaches widgets in the default group (created by `bb9780_lvgl_add_*()`).
-    `encoder_step` in the IO config (or `esp_lcd_bb9780_set_encoder_step()`)
-    sets trackpad units per step, default 2; higher is less sensitive.
+  - *Keys*: no cursor. Rolling sends arrow keys (up/down and left/right
+    separately) and the click is Enter, through the keypad device. For grids:
+    `lv_gridnav`, button matrices, keyboards. Only the ESP32 side differs; the
+    phone sees encoder mode.
+
+  `encoder_step` in the IO config (or `esp_lcd_bb9780_set_encoder_step()`)
+  sets trackpad units per step or arrow key, default 2; higher is less
+  sensitive. An app can switch modes per screen.
 - **Keyboard:** characters, Enter, Backspace, Del and Back (Esc), plus arrow
   keys with Alt + trackpad. `bb9780_lvgl_add_keypad()` feeds them to LVGL;
   without LVGL, use `esp_lcd_bb9780_read_key()`.
@@ -113,13 +119,15 @@ idf.py set-target esp32s3 build flash monitor
 ```
 
 It starts a Wi-Fi access point **BB9780-LVGL** (password `blackberry`) and
-runs LVGL's widgets demo with the trackpad in encoder mode. It hides the
-demo's on-screen keyboard, since the phone has a real one. A small button in
-the bottom-right corner (*Cursor* / *Focus*) switches trackpad modes from
-LVGL. `idf.py menuconfig` → *BB9780 demo* switches to joining an existing
-network, changes the network name and password, picks the starting trackpad
-mode, or swaps in a test screen. The test screen covers typing, vibrate, tone, an
-animation and live link statistics.
+shows a dark home screen: a grid of app tiles that the trackpad moves through
+in keys mode, a status bar with the link's round-trip time, and placeholder
+app pages (encoder mode) that the Back key leaves. The last tile switches the
+trackpad between focus navigation and the cursor. `idf.py menuconfig` →
+*BB9780 demo* switches to joining an existing network, changes the network
+name and password, picks the starting trackpad mode, or swaps in LVGL's
+widgets demo (its on-screen keyboard hidden, a corner button to switch
+trackpad modes) or a test screen covering typing, vibrate, tone, an animation
+and live link statistics.
 
 `sdkconfig.defaults` assumes octal PSRAM (N8R8/N16R8 modules); for quad
 PSRAM, set `CONFIG_SPIRAM_MODE_QUAD`.
@@ -138,6 +146,11 @@ and open the `.jad` from Media → Explore.
    tiles and painting (near 1000 means the phone is the bottleneck), the
    pixel format and the trackpad mode the ESP32 chose (*cursor* or *focus*). Menu → *Disconnect* leaves (Back is sent to the ESP32 as
    Esc).
+
+The cursor behaves like a laptop touchpad: movement keeps fractions of a
+pixel, and the speed-based acceleration is smooth and capped. It builds on
+the phone's own trackpad sensitivity setting. *Cursor speed* (a slider, on the connect screen and in
+the menu while the cursor is shown) sets the base speed.
 
 The phone reconnects by itself when the ESP32 reboots.
 

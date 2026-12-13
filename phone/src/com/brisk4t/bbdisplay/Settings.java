@@ -13,7 +13,7 @@ final class Settings {
 
     String host = "192.168.4.1";
     int port = 7070;
-    int speed = 1; // index into DisplayScreen.SPEEDS
+    int cursorSpeed = Pointer.DEFAULT_SPEED; // Pointer.MIN_SPEED..MAX_SPEED
     boolean showStats;
     boolean keepAwake = true; // Link.KEEP_AWAKE_MS traffic so the phone's Wi-Fi doesn't doze
 
@@ -26,9 +26,12 @@ final class Settings {
                 DataInputStream in = new DataInputStream(new ByteArrayInputStream(rs.getRecord(1)));
                 s.host = in.readUTF();
                 s.port = in.readInt();
-                s.speed = in.readInt();
+                int oldSpeed = in.readInt(); // 0.4.0 and older: slow, normal, fast
+                s.cursorSpeed = oldSpeed == 0 ? 3 : oldSpeed == 2 ? 8 : Pointer.DEFAULT_SPEED;
                 s.showStats = in.readBoolean();
                 s.keepAwake = in.readBoolean(); // absent in records from 0.3.0 and older: stays true
+                int speed = in.readInt();       // absent before 0.5.0
+                s.cursorSpeed = Math.max(Pointer.MIN_SPEED, Math.min(Pointer.MAX_SPEED, speed));
             }
         }
         catch (Exception e) {
@@ -47,9 +50,10 @@ final class Settings {
             DataOutputStream out = new DataOutputStream(bytes);
             out.writeUTF(host);
             out.writeInt(port);
-            out.writeInt(speed);
+            out.writeInt(1); // the old three-step speed, kept so the record layout stays readable
             out.writeBoolean(showStats);
             out.writeBoolean(keepAwake);
+            out.writeInt(cursorSpeed);
             byte[] data = bytes.toByteArray();
             rs = RecordStore.openRecordStore(STORE, true);
             if (rs.getNumRecords() > 0) {

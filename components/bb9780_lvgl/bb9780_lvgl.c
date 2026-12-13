@@ -80,7 +80,7 @@ esp_err_t bb9780_lvgl_set_nav_mode(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_
 {
     esp_err_t err = esp_lcd_bb9780_set_nav_mode(io, mode);
     lv_group_t *group = lv_group_get_default();
-    if (err == ESP_OK && mode == ESP_LCD_BB9780_NAV_ENCODER && group && !lv_group_get_focused(group)) {
+    if (err == ESP_OK && mode != ESP_LCD_BB9780_NAV_POINTER && group && !lv_group_get_focused(group)) {
         lv_group_focus_next(group);
     }
     return err;

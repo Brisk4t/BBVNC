@@ -26,6 +26,7 @@ final class Link implements Runnable {
     private final NavListener navListener;
     private volatile int navMode = Proto.NAV_POINTER;
     private volatile boolean stopped;
+    volatile Pointer pointer; // cursor diagnostics for the statistics line, set by DisplayScreen
     private Timer timer;
 
     private final Object outLock = new Object();
@@ -462,7 +463,8 @@ final class Link implements Runnable {
         int rtt = Math.max(rttMs, pingOut ? (int) (now - pingSent) : -1);
         frame.setStats((bytes / 1024) + "KiB/s " + syncs + "fps rtt" + (rtt < 0 ? "-" : String.valueOf(rtt))
                        + " tile" + tileMs + " paint" + frame.paintMs + " " + (frame.modeName.startsWith("565 ") ? frame.modeName.substring(4) : frame.modeName) + " "
-                       + (navMode == Proto.NAV_ENCODER ? "focus" : "cursor") + (keepAwake ? " awake" : ""));
+                       + (navMode == Proto.NAV_ENCODER ? "focus" : "cursor") + (keepAwake ? " awake" : "")
+                       + (pointer != null && navMode != Proto.NAV_ENCODER ? "\n" + pointer.report() : ""));
         bytes = 0;
         syncs = 0;
         rttMs = -1;

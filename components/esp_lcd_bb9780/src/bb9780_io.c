@@ -38,6 +38,7 @@ static const char *TAG = "bb9780";
 #define RX_TIMEOUT_US (8 * 1000 * 1000) // drop a phone that sent nothing for this long
 #define COALESCE_MS 4                   // wait after the first change, to batch more of the frame
 #define KEY_QUEUE_LEN 32
+#define MAX_NAV_KEYS 4 // arrow keys from one trackpad movement in keys mode
 #define MAX_FRAMES_IN_FLIGHT 8             // unacknowledged SYNCs before the sender waits (phones that ACK)
 #define MAX_BYTES_IN_FLIGHT (32 * 1024)    // ...or unacknowledged frame bytes: ~90 ms at the 9780's ~350 KiB/s
 #define ACK_TIMEOUT_US (2 * 1000 * 1000)  // stop waiting for a lost ACK after this
@@ -104,6 +105,8 @@ struct bb9780_io {
     bool nav_mode_changed; // sender must send NAV_MODE
     int32_t enc_units;     // trackpad units not yet turned into encoder steps
     bool enc_pressed, enc_latched;
+    int32_t key_units_x, key_units_y; // keys mode: trackpad units not yet turned into arrow keys
+    bool key_enter_down;              // keys mode: Enter press queued, release not yet
     QueueHandle_t keys;
     esp_lcd_bb9780_stats_t stats;
 
@@ -716,7 +719,8 @@ static void sender_task(void *arg)
         // Trackpad mode
         portENTER_CRITICAL(&s->mux);
         bool mode_changed = s->nav_mode_changed;
-        uint8_t mode = (uint8_t)s->nav_mode;
+        // Keys mode is encoder mode on the phone
+        uint8_t mode = s->nav_mode == ESP_LCD_BB9780_NAV_POINTER ? BB9780_NAV_MODE_POINTER : BB9780_NAV_MODE_ENCODER;
         s->nav_mode_changed = false;
         portEXIT_CRITICAL(&s->mux);
         if (ok && mode_changed) {
@@ -778,27 +782,82 @@ static void set_pointer(bb9780_io_t *s, uint16_t x, uint16_t y, bool pressed)
     portEXIT_CRITICAL(&s->mux);
 }
 
-// Releases a held touch or encoder button (call with mux held)
-static void release_inputs_locked(bb9780_io_t *s)
+// Releases a held touch or encoder button (call with mux held). Returns
+// whether a keys-mode Enter is down: the caller then queues its release.
+static bool release_inputs_locked(bb9780_io_t *s)
 {
+    bool enter_down = s->key_enter_down;
     s->ptr_pressed = s->ptr_latched = false;
     s->enc_pressed = s->enc_latched = false;
     s->enc_units = 0;
+    s->key_units_x = s->key_units_y = 0;
+    s->key_enter_down = false;
+    return enter_down;
 }
 
-// Encoder-mode trackpad movement and button from a NAV message
+static void queue_key(bb9780_io_t *s, uint32_t key, bool pressed)
+{
+    esp_lcd_bb9780_key_t k = {.key = key, .pressed = pressed};
+    if (xQueueSend(s->keys, &k, 0) != pdTRUE) {
+        ESP_LOGD(TAG, "key queue full, dropped key %" PRIu32, key);
+    }
+}
+
+// Turns whole steps of *units into up to `room` arrow keys (key_pos for
+// positive units); the remainder carries over. Call with mux held.
+static int take_arrows(int32_t *units, int step, uint32_t key_pos, uint32_t key_neg, uint32_t *out, int room)
+{
+    int n = 0;
+    while (n < room && abs(*units) >= step) {
+        out[n++] = *units > 0 ? key_pos : key_neg;
+        *units += *units > 0 ? -step : step;
+    }
+    if (n == room) {
+        *units = 0; // a fast flick: don't let the rest pile up
+    }
+    return n;
+}
+
+// Encoder- or keys-mode trackpad movement and button from a NAV message
 static void add_nav(bb9780_io_t *s, int16_t dx, int16_t dy, bool pressed)
 {
+    uint32_t arrows[MAX_NAV_KEYS];
+    int n = 0;
+    bool enter_changed = false;
+    // Only the main direction counts, so sideways drift doesn't add steps
+    bool horizontal = abs(dx) >= abs(dy);
+    int d = horizontal ? dx : dy;
     portENTER_CRITICAL(&s->mux);
     if (s->nav_mode == ESP_LCD_BB9780_NAV_ENCODER) { // drop NAV still in flight from before a switch
-        // Only the main direction counts, so sideways drift doesn't add steps
-        int d = abs(dx) >= abs(dy) ? dx : dy;
         s->enc_units += d;
         s->stats.nav_units += (uint32_t)abs(d);
         s->enc_pressed = pressed;
         s->enc_latched |= pressed;
     }
+    else if (s->nav_mode == ESP_LCD_BB9780_NAV_KEYS) {
+        int step = s->cfg.encoder_step;
+        if (d != 0) {
+            // A change of direction starts the new axis from zero
+            int32_t *units = horizontal ? &s->key_units_x : &s->key_units_y;
+            *(horizontal ? &s->key_units_y : &s->key_units_x) = 0;
+            *units += d;
+            s->stats.nav_units += (uint32_t)abs(d);
+            n = horizontal ? take_arrows(units, step, BB9780_KEY_RIGHT, BB9780_KEY_LEFT, arrows, MAX_NAV_KEYS)
+                           : take_arrows(units, step, BB9780_KEY_DOWN, BB9780_KEY_UP, arrows, MAX_NAV_KEYS);
+        }
+        enter_changed = pressed != s->key_enter_down;
+        s->key_enter_down = pressed;
+    }
     portEXIT_CRITICAL(&s->mux);
+
+    // Each arrow is a press and a release; the click is Enter, held as long as the trackpad
+    for (int i = 0; i < n; i++) {
+        queue_key(s, arrows[i], true);
+        queue_key(s, arrows[i], false);
+    }
+    if (enter_changed) {
+        queue_key(s, BB9780_KEY_ENTER, pressed);
+    }
 }
 
 static void drop_client(bb9780_io_t *s)
@@ -816,8 +875,11 @@ static void drop_client(bb9780_io_t *s)
     portENTER_CRITICAL(&s->mux);
     s->stats.connected = false;
     s->stats.rtt_ms = 0;
-    release_inputs_locked(s);
+    bool enter_down = release_inputs_locked(s);
     portEXIT_CRITICAL(&s->mux);
+    if (enter_down) {
+        queue_key(s, BB9780_KEY_ENTER, false);
+    }
     s->rxlen = 0;
     ESP_LOGI(TAG, "phone disconnected");
     if (s->cfg.on_connection) {
@@ -914,10 +976,7 @@ static void handle_msg(bb9780_io_t *s, uint8_t type, const uint8_t *p, uint32_t 
         break;
     case BB9780_MSG_KEY:
         if (len >= 5) {
-            esp_lcd_bb9780_key_t k = {.key = get_u32(p), .pressed = p[4] != 0};
-            if (xQueueSend(s->keys, &k, 0) != pdTRUE) {
-                ESP_LOGD(TAG, "key queue full, dropped key %" PRIu32, k.key);
-            }
+            queue_key(s, get_u32(p), p[4] != 0);
         }
         break;
     case BB9780_MSG_ACK:
@@ -1215,16 +1274,21 @@ esp_err_t esp_lcd_bb9780_read_key(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_k
 esp_err_t esp_lcd_bb9780_set_nav_mode(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_nav_mode_t mode)
 {
     bb9780_io_t *s = bb9780_io_from_handle(io);
-    ESP_RETURN_ON_FALSE(s && (mode == ESP_LCD_BB9780_NAV_POINTER || mode == ESP_LCD_BB9780_NAV_ENCODER),
+    ESP_RETURN_ON_FALSE(s && (mode == ESP_LCD_BB9780_NAV_POINTER || mode == ESP_LCD_BB9780_NAV_ENCODER ||
+                              mode == ESP_LCD_BB9780_NAV_KEYS),
                         ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    bool enter_down = false;
     portENTER_CRITICAL(&s->mux);
     bool changed = s->nav_mode != mode;
     if (changed) {
         s->nav_mode = mode;
         s->nav_mode_changed = true;
-        release_inputs_locked(s);
+        enter_down = release_inputs_locked(s);
     }
     portEXIT_CRITICAL(&s->mux);
+    if (enter_down) {
+        queue_key(s, BB9780_KEY_ENTER, false);
+    }
     if (changed) {
         xTaskNotifyGive(s->sender_task); // the sender tells the phone
     }
@@ -1238,6 +1302,7 @@ esp_err_t esp_lcd_bb9780_set_encoder_step(esp_lcd_panel_io_handle_t io, uint8_t 
     portENTER_CRITICAL(&s->mux);
     s->cfg.encoder_step = units;
     s->enc_units = 0;
+    s->key_units_x = s->key_units_y = 0;
     portEXIT_CRITICAL(&s->mux);
     return ESP_OK;
 }

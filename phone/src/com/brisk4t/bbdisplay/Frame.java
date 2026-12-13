@@ -46,8 +46,10 @@ final class Frame extends Field {
 
     private int ox; // framebuffer position on the screen (centred)
     private int oy;
-    private int cx; // cursor, framebuffer coordinates
+    private int cx; // cursor as drawn, framebuffer coordinates
     private int cy;
+    private int tx; // where the trackpad has sent it: the drawn cursor glides there
+    private int ty;
     private boolean pressed;
     private boolean cursorVisible = true;
     volatile int paintMs; // time spent drawing the framebuffer, reset by the stats tick
@@ -83,6 +85,8 @@ final class Frame extends Field {
                 fbH = h;
                 cx = w / 2;
                 cy = h / 2;
+                tx = cx;
+                ty = cy;
             }
         }
         synchronized (UiApplication.getEventLock()) {
@@ -174,7 +178,7 @@ final class Frame extends Field {
         synchronized (UiApplication.getEventLock()) {
             stats = s;
             if (showStats) {
-                invalidate(0, 0, getWidth(), getFont().getHeight() + 4);
+                invalidate(0, 0, getWidth(), 2 * getFont().getHeight() + 6);
             }
         }
     }
@@ -186,10 +190,38 @@ final class Frame extends Field {
         invalidate();
     }
 
-    /** Moves the cursor within the framebuffer; returns true if it moved. */
-    boolean moveCursor(int dx, int dy) {
-        int nx = Math.max(0, Math.min(fbW - 1, cx + dx));
-        int ny = Math.max(0, Math.min(fbH - 1, cy + dy));
+    /** Moves where the cursor is heading, within the framebuffer; glide() draws the way there. */
+    void moveCursor(int dx, int dy) {
+        tx = Math.max(0, Math.min(fbW - 1, tx + dx));
+        ty = Math.max(0, Math.min(fbH - 1, ty + dy));
+    }
+
+    /**
+     * One animation step (~60 per second): the drawn cursor covers part of
+     * the way to its target, so the trackpad's coarse steps become a glide.
+     * Returns true if it moved.
+     */
+    boolean glide() {
+        int nx = cx + glideStep(tx - cx);
+        int ny = cy + glideStep(ty - cy);
+        return place(nx, ny);
+    }
+
+    /** Puts the drawn cursor at its target at once (a click lands where the cursor was heading). */
+    boolean snap() {
+        return place(tx, ty);
+    }
+
+    // 60% of the remaining distance, at least a pixel
+    private static int glideStep(int d) {
+        if (d == 0) {
+            return 0;
+        }
+        int step = d * 154 / 256;
+        return step != 0 ? step : (d > 0 ? 1 : -1);
+    }
+
+    private boolean place(int nx, int ny) {
         if (nx == cx && ny == cy) {
             return false;
         }
@@ -241,12 +273,23 @@ final class Frame extends Field {
             drawBanner(g, status);
         }
         if (showStats && stats != null) {
+            // One line per '\n'-separated part
             Font f = getFont();
-            int w = f.getAdvance(stats) + 8;
-            g.setColor(0x000000);
-            g.fillRect(0, 0, w, f.getHeight() + 4);
-            g.setColor(0x00FF00);
-            g.drawText(stats, 4, 2);
+            int y = 0;
+            int start = 0;
+            while (start <= stats.length()) {
+                int end = stats.indexOf('\n', start);
+                if (end < 0) {
+                    end = stats.length();
+                }
+                String line = stats.substring(start, end);
+                g.setColor(0x000000);
+                g.fillRect(0, y, f.getAdvance(line) + 8, f.getHeight() + 2);
+                g.setColor(0x00FF00);
+                g.drawText(line, 4, y + 1);
+                y += f.getHeight() + 2;
+                start = end + 1;
+            }
         }
     }
 

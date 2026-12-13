@@ -2,8 +2,8 @@
 //
 // The display setup is the same as for an SPI panel; only the three
 // constructors (panel IO, panel, touch) are BB9780-specific. The trackpad is
-// both a touch device (pointer mode) and an LVGL encoder (encoder mode); the
-// app picks the mode and the phone follows.
+// a touch device (pointer mode), an LVGL encoder (encoder mode) or arrow keys
+// (keys mode); the app picks the mode and the phone follows.
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
@@ -11,18 +11,18 @@
 
 #include "bb9780_lvgl.h"
 #include "esp_lcd_bb9780.h"
+#include "lighten.h"
+#include "shell.h"
 #include "test_screen.h"
 #include "wifi.h"
 
 #if CONFIG_DEMO_UI_WIDGETS
 #include "lv_demos.h"
 #endif
-#if CONFIG_DEMO_LIGHT_UI
-#include "lvgl_private.h" // to reach the styles attached to an object
-#endif
 
 static const char *TAG = "demo";
 
+#if !CONFIG_DEMO_UI_HOME
 static lv_obj_t *nav_label;
 
 // Shows the mode the button switches to
@@ -42,6 +42,7 @@ static void nav_button_clicked(lv_event_t *e)
 }
 
 // A small button above the UI (top layer) that switches trackpad modes
+// (the home screen has a tile for this instead)
 static void create_nav_button(esp_lcd_panel_io_handle_t io)
 {
     lv_obj_t *btn = lv_button_create(lv_layer_top());
@@ -88,35 +89,6 @@ static void add_keyboard_hider(lv_obj_t *obj)
     }
 }
 
-#if CONFIG_DEMO_LIGHT_UI
-// Shadows are wide soft gradients that compress badly and redraw a large area
-// around every widget that changes; transitions take several frames per
-// press. Styles are shared (theme styles by every widget of a kind), so
-// editing the ones in use covers most widgets created later too.
-static void strip_style(lv_style_t *style)
-{
-    lv_style_value_t v;
-    if (lv_style_is_const(style)) {
-        return;
-    }
-    if (lv_style_get_prop(style, LV_STYLE_SHADOW_WIDTH, &v) == LV_STYLE_RES_FOUND ||
-        lv_style_get_prop(style, LV_STYLE_SHADOW_OPA, &v) == LV_STYLE_RES_FOUND ||
-        lv_style_get_prop(style, LV_STYLE_SHADOW_SPREAD, &v) == LV_STYLE_RES_FOUND) {
-        lv_style_set_shadow_opa(style, LV_OPA_TRANSP);
-    }
-    lv_style_remove_prop(style, LV_STYLE_TRANSITION);
-}
-
-// Also stops scrolling from coasting or bouncing: each is many extra frames
-static void lighten(lv_obj_t *obj)
-{
-    for (uint32_t i = 0; i < obj->style_cnt; i++) {
-        if (!obj->styles[i].is_trans) {
-            strip_style((lv_style_t *)obj->styles[i].style);
-        }
-    }
-    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLL_MOMENTUM | LV_OBJ_FLAG_SCROLL_ELASTIC);
-}
 #endif
 
 static void on_connection(esp_lcd_panel_io_handle_t io, bool connected, void *ctx)
@@ -181,8 +153,15 @@ void app_main(void)
 
     // Keyboard and the trackpad's encoder mode; both before the UI, so its widgets join their group
     lvgl_port_lock(0);
-    bb9780_lvgl_add_keypad(io, disp);
-    bb9780_lvgl_add_encoder(io, disp);
+    lv_indev_t *keypad = bb9780_lvgl_add_keypad(io, disp);
+    lv_indev_t *encoder = bb9780_lvgl_add_encoder(io, disp);
+#if CONFIG_DEMO_UI_HOME
+#if CONFIG_DEMO_NAV_POINTER
+    shell_start(io, keypad, encoder, true);
+#else
+    shell_start(io, keypad, encoder, false);
+#endif
+#else
 #if CONFIG_DEMO_UI_WIDGETS
     lv_demo_widgets();
 #else
@@ -190,14 +169,12 @@ void app_main(void)
 #endif
     for_each_obj(lv_screen_active(), add_keyboard_hider);
     create_nav_button(io);
-#if CONFIG_DEMO_LIGHT_UI
-    for_each_obj(lv_screen_active(), lighten);
-    for_each_obj(lv_layer_top(), lighten);
-    lv_obj_report_style_change(NULL); // shared styles changed: refresh every widget
-#endif
+    lighten_tree(lv_screen_active());
+    lighten_tree(lv_layer_top());
 #if CONFIG_DEMO_NAV_ENCODER
     bb9780_lvgl_set_nav_mode(io, ESP_LCD_BB9780_NAV_ENCODER);
     update_nav_button(io);
+#endif
 #endif
     lvgl_port_unlock();
 

@@ -16,16 +16,27 @@ import net.rim.device.api.ui.container.FullScreen;
  * arrow keys in both modes. Back is sent as Esc, so leave with Menu, Disconnect.
  */
 final class DisplayScreen extends FullScreen implements Link.NavListener {
-    static final int[] SPEEDS = {2, 3, 5};
-    static final String[] SPEED_NAMES = {"slow", "normal", "fast"};
     private static final int MAX_ARROWS_PER_EVENT = 3;
 
     private final Settings settings;
     private final Frame frame = new Frame();
     private final Link link;
+    private final Pointer pointer = new Pointer();
+    private final int[] step = new int[2];
     private boolean pressed;
     private int navMode = Proto.NAV_POINTER; // UI thread only
     private boolean attached;
+    private boolean inFront; // not covered by a menu or popup: our trackpad settings apply
+    private int glideId = -1; // the repeating cursor animation, while attached
+
+    // ~60 times a second: move the drawn cursor toward its target, and tell the ESP32 where it is
+    private final Runnable glide = new Runnable() {
+        public void run() {
+            if (navMode == Proto.NAV_POINTER && frame.glide()) {
+                link.sendPointer(frame.cursorX(), frame.cursorY(), pressed);
+            }
+        }
+    };
 
     DisplayScreen(Settings settings) {
         super(Screen.DEFAULT_MENU);
@@ -34,21 +45,40 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
         frame.setShowStats(settings.showStats);
         link = new Link(settings.host, settings.port, frame, this);
         link.keepAwake = settings.keepAwake;
+        pointer.setSpeed(settings.cursorSpeed);
+        link.pointer = pointer;
     }
 
     protected void onUiEngineAttached(boolean attached) {
         super.onUiEngineAttached(attached);
         this.attached = attached;
+        inFront = attached;
+        applyTrackpadFilter();
+        UiApplication app = UiApplication.getUiApplication();
         if (attached) {
-            applyTrackpadFilter();
             link.start();
+            glideId = app.invokeLater(glide, 16, true);
         }
         else {
             link.stop();
-            if (Trackball.isSupported()) {
-                Trackball.setFilter(Trackball.getFilterForSystem()); // back to the user's setting
+            if (glideId != -1) {
+                app.cancelInvokeLater(glideId);
+                glideId = -1;
             }
         }
+    }
+
+    // Menus and popups get the phone's usual trackpad feel
+    protected void onObscured() {
+        super.onObscured();
+        inFront = false;
+        applyTrackpadFilter();
+    }
+
+    protected void onExposed() {
+        super.onExposed();
+        inFront = attached;
+        applyTrackpadFilter();
     }
 
     // ---- trackpad mode (chosen by the ESP32) -------------------------------
@@ -60,19 +90,27 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
                 pressed = false; // the ESP32 releases held buttons on a switch
                 frame.setPressed(false);
                 frame.setCursorVisible(mode == Proto.NAV_POINTER);
+                pointer.reset();
                 applyTrackpadFilter();
             }
         });
     }
 
-    // Pointer: unfiltered, every movement at once. Encoder: the system-wide
-    // filter, tuned for stepping through lists like the phone's menus. (Not the
-    // app's current filter: older versions could leave the pointer one set.)
+    // Pointer: unfiltered, every movement at once; Pointer does its own
+    // acceleration. Encoder, and whenever this screen is not in front: the
+    // user's system filter, tuned for stepping through lists. (Not the app's
+    // current filter: older versions could leave the pointer one set.)
+    // Sensitivity always stays the user's, set explicitly: 0.5.0 raised it
+    // for the cursor, which made the 9780's trackpad report less movement,
+    // and SENSITIVITY_UNSET may not undo that.
     private void applyTrackpadFilter() {
-        if (attached && Trackball.isSupported()) {
-            Trackball.setFilter(navMode == Proto.NAV_POINTER ? Trackball.FILTER_NO_TIME_WINDOW
-                                                             : Trackball.getFilterForSystem());
+        if (!Trackball.isSupported()) {
+            return;
         }
+        Trackball.setFilter(inFront && navMode == Proto.NAV_POINTER ? Trackball.FILTER_NO_TIME_WINDOW
+                                                                    : Trackball.getFilterForSystem());
+        Trackball.setSensitivityX(Trackball.getSensitivityXForSystem());
+        Trackball.setSensitivityY(Trackball.getSensitivityYForSystem());
     }
 
     // ---- trackpad --------------------------------------------------------
@@ -85,16 +123,11 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
         else if (navMode == Proto.NAV_ENCODER) {
             link.sendNav(dx, dy, pressed);
         }
-        else if (frame.moveCursor(accelerate(dx), accelerate(dy))) {
-            link.sendPointer(frame.cursorX(), frame.cursorY(), pressed);
+        else {
+            pointer.move(dx, dy, time, step);
+            frame.moveCursor(step[0], step[1]); // the glide draws it and tells the ESP32
         }
         return true;
-    }
-
-    // Trackpad units are coarse: scale by speed, and more for fast flicks
-    private int accelerate(int d) {
-        int magnitude = d < 0 ? -d : d;
-        return d * SPEEDS[settings.speed] * (2 + magnitude) / 2;
     }
 
     private void arrows(int d, int positiveKey, int negativeKey) {
@@ -120,6 +153,7 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
             link.sendNav(0, 0, p);
             return;
         }
+        frame.snap(); // press and release land where the cursor was heading
         frame.setPressed(p);
         link.sendPointer(frame.cursorX(), frame.cursorY(), p);
     }
@@ -161,10 +195,16 @@ final class DisplayScreen extends FullScreen implements Link.NavListener {
 
     protected void makeMenu(Menu menu, int instance) {
         if (navMode == Proto.NAV_POINTER) {
-            menu.add(new MenuItem("Cursor speed: " + SPEED_NAMES[settings.speed], 10, 10) {
+            menu.add(new MenuItem("Cursor speed...", 10, 10) {
                 public void run() {
-                    settings.speed = (settings.speed + 1) % SPEEDS.length;
-                    settings.save();
+                    UiApplication.getUiApplication().pushScreen(new SpeedPopup(settings.cursorSpeed,
+                                                                               new SpeedPopup.Listener() {
+                        public void speedChanged(int speed) {
+                            settings.cursorSpeed = speed;
+                            pointer.setSpeed(speed);
+                            settings.save();
+                        }
+                    }));
                 }
             });
         }
