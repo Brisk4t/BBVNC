@@ -3,14 +3,6 @@
 
 #include <string.h>
 
-void bb9780_put_header(uint8_t *out, uint8_t type, uint32_t len)
-{
-    out[0] = type;
-    out[1] = (uint8_t)(len >> 16);
-    out[2] = (uint8_t)(len >> 8);
-    out[3] = (uint8_t)len;
-}
-
 static inline void put_pixel(uint8_t *out, uint16_t px, bool big_endian)
 {
     if (big_endian) {

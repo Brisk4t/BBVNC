@@ -1,12 +1,17 @@
 // BB9780 panel IO: an emulated MIPI-DCS display controller whose framebuffer
-// is streamed over TCP to the BBDisplay phone app.
+// is served over VNC (RFB 3.3/3.7/3.8). Any VNC viewer can connect; the
+// BBDisplay phone app also asks for the private extensions in
+// bb9780_protocol.h (pack tiles, trackpad modes, vibrate, pings).
 //
 // Tasks:
-//   server: accepts the phone, reads its input messages, drops dead links
-//   sender: encodes changed framebuffer areas and sends them, plus pings
-// Locks (always taken in this order): send_lock (socket writes), fb_lock
-// (framebuffer, dirty map and controller registers).
+//   server: accepts viewers (the newest wins), runs the handshake, reads
+//           their input messages, drops dead links
+//   sender: when the viewer has asked for an update and something changed,
+//           encodes the changed areas and sends them; also extension messages
+// Locks (always taken in this order): send_lock (socket writes and what the
+// sender encodes for), fb_lock (framebuffer, dirty map and controller registers).
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
@@ -16,6 +21,7 @@
 #include "esp_lcd_panel_io_interface.h"
 #include "esp_log.h"
 #include "esp_memory_utils.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -25,6 +31,7 @@
 
 #include "bb9780_codec.h"
 #include "bb9780_priv.h"
+#include "bb9780_rfb.h"
 #include "esp_lcd_bb9780.h"
 
 static const char *TAG = "bb9780";
@@ -33,17 +40,42 @@ static const char *TAG = "bb9780";
 #define CELL_W 32 // dirty-tracking cell size; a cell row is one bit per 32 px column
 #define CELL_H 24
 #define MAX_WIDTH (CELL_W * 32)
-#define TX_HEADER (BB9780_HEADER_SIZE + BB9780_TILE_HEADER_SIZE)
+#define RECT_HEADER 12 // x, y, w, h, encoding
 #define PING_INTERVAL_US (2 * 1000 * 1000)
-#define RX_TIMEOUT_US (8 * 1000 * 1000) // drop a phone that sent nothing for this long
+#define RX_TIMEOUT_US (8 * 1000 * 1000) // drop a phone (extension client) that sent nothing for this long
 #define COALESCE_MS 4                   // wait after the first change, to batch more of the frame
 #define KEY_QUEUE_LEN 32
-#define MAX_NAV_KEYS 4 // arrow keys from one trackpad movement in keys mode
-#define MAX_FRAMES_IN_FLIGHT 8             // unacknowledged SYNCs before the sender waits (phones that ACK)
-#define MAX_BYTES_IN_FLIGHT (32 * 1024)    // ...or unacknowledged frame bytes: ~90 ms at the 9780's ~350 KiB/s
-#define ACK_TIMEOUT_US (2 * 1000 * 1000)  // stop waiting for a lost ACK after this
-#define BATCH_CAP 8192                    // tiles are gathered into sends of up to this many bytes
-#define MOVE_MIN_AREA (64 * 64)           // smaller changed areas aren't searched for scrolled content
+#define MAX_NAV_KEYS 4      // arrow keys from one trackpad movement in keys mode
+#define MAX_REQUESTS 4      // update requests remembered ahead (the phone keeps two outstanding)
+#define BATCH_CAP 8192      // rectangles are gathered into sends of up to this many bytes
+#define STRIP_BYTES 16384   // boxes are encoded in strips of at most this much raw pixel data
+#define MOVE_MIN_AREA (64 * 64) // smaller changed areas aren't searched for scrolled content
+#define RX_BUF 128          // longest message read whole: 36 bytes (an extension message)
+#define MAX_EXT_PAYLOAD 32  // longer extension messages are skipped
+#define AUTH_FAIL_DELAY_MS 1000 // after a wrong password, to slow down guessing
+
+// RFB message types and encodings (RFC 6143)
+#define RFB_SET_PIXEL_FORMAT 0
+#define RFB_SET_ENCODINGS 2
+#define RFB_UPDATE_REQUEST 3
+#define RFB_KEY_EVENT 4
+#define RFB_POINTER_EVENT 5
+#define RFB_CUT_TEXT 6
+#define RFB_FB_UPDATE 0
+#define RFB_ENC_RAW 0
+#define RFB_ENC_COPYRECT 1
+#define RFB_ENC_HEXTILE 5
+#define RFB_SEC_NONE 1
+#define RFB_SEC_VNC 2
+
+// What a viewer asked for: pixel format and the encodings it decodes
+typedef struct {
+    bb9780_pixfmt_t pf;
+    bool pack;     // BB9780_RFB_ENC_PACK
+    bool hextile;
+    bool copyrect;
+    bool ext;      // BB9780 messages
+} client_caps_t;
 
 struct bb9780_io {
     esp_lcd_panel_io_t base;
@@ -65,36 +97,40 @@ struct bb9780_io {
     esp_lcd_panel_io_color_trans_done_cb_t on_color_trans_done;
     void *cb_ctx;
 
-    // Connection (client_fd and phone_big_endian change under send_lock)
+    // Connection (client_fd and caps change under send_lock)
     SemaphoreHandle_t send_lock;
     int client_fd;
-    bool phone_big_endian;
-    bool phone_moves; // phone handles MOVE
-    bool phone_pack;  // phone decodes BB9780_ENC_PACK
-    uint8_t *txbuf;
+    client_caps_t caps;      // what the sender encodes for
+    client_caps_t caps_next; // as the viewer last set it (mux)
+    bool caps_changed;       // (mux)
+    int requests;            // update requests not yet answered (mux)
+    bool awaiting_request;   // an update went out: time the next request for frame_ms (mux)
+    int64_t update_sent_us;  // (mux)
+    uint8_t *txbuf;          // one encoded rectangle (sender task)
     size_t txcap;
-    uint8_t *batch; // messages waiting to go out in one send (sender task)
+    uint8_t *batch; // rectangles waiting to go out in one send (sender task)
     size_t batch_len;
-    bool frame_acks;      // this phone ACKs SYNCs
-    uint32_t frame_seq;   // last SYNC sent
-    int frames_in_flight; // SYNCs not yet ACKed (mux)
-    uint32_t bytes_in_flight;
-    int64_t frame_sent_us[MAX_FRAMES_IN_FLIGHT], last_frame_us;
-    uint32_t frame_bytes[MAX_FRAMES_IN_FLIGHT];
-    uint16_t *shadow;  // what the phone shows: tiles shrink to the pixels that differ from it
-    bool shadow_valid; // false: send dirty areas whole (new phone, inversion change...) (fb_lock)
-    bb9780_pack_work_t *pack_work; // encoder scratch (sender task, under fb_lock)
+    uint16_t *shadow;  // what the viewer shows: rectangles shrink to the pixels that differ from it
+    bool shadow_valid; // false: send dirty areas whole (new viewer, inversion change...) (fb_lock)
+    bb9780_box_t *boxes; // the changed areas of one update (sender task)
+    int max_boxes;
+    uint32_t *upd_dirty;   // the cells taken for this update (sender task)
+    bb9780_box_t upd_area; // their bounding box (sender task)
+    bool upd_inverted;     // display inversion when they were taken (sender task)
+    bb9780_pack_work_t *pack_work; // encoder scratch (sender task)
     uint16_t *pack_px;
     void *move_work;
-    uint32_t fill_left; // speed test bytes still to send (mux)
     int64_t last_ping_us;
     bool pong_pending; // the phone pinged us: sender replies with pong_token
     uint32_t pong_token;
 
     // Server task state
     int listen_fd;
-    uint8_t rxbuf[64];
+    uint8_t rxbuf[RX_BUF];
     size_t rxlen;
+    uint32_t skip_left;      // bytes of a message being skipped (clipboard, long extension message)
+    uint32_t enc_left;       // SetEncodings entries still to read
+    client_caps_t enc_build; // the encodings read so far
     int64_t last_rx_us;
 
     // Input (mux)
@@ -135,13 +171,19 @@ bool bb9780_io_read_pointer(bb9780_io_t *s, uint16_t *x, uint16_t *y)
 // ---------------------------------------------------------------------------
 // Framebuffer ("controller RAM")
 
-static inline void mark_dirty(bb9780_io_t *s, int x0, int y0, int x1, int y1)
+// Marks the cells a pixel rectangle touches in a dirty map
+static inline void mark_cells(uint32_t *dirty, int x0, int y0, int x1, int y1)
 {
     for (int r = y0 / CELL_H; r <= y1 / CELL_H; r++) {
         int c0 = x0 / CELL_W, c1 = x1 / CELL_W;
         uint32_t bits = (c1 - c0 == 31) ? 0xFFFFFFFFu : (((1u << (c1 - c0 + 1)) - 1) << c0);
-        s->dirty[r] |= bits;
+        dirty[r] |= bits;
     }
+}
+
+static inline void mark_dirty(bb9780_io_t *s, int x0, int y0, int x1, int y1)
+{
+    mark_cells(s->dirty, x0, y0, x1, y1);
 }
 
 // Marks the whole screen for sending, whole (the phone's copy can't be diffed against)
@@ -392,6 +434,7 @@ static inline uint32_t get_u32(const uint8_t *p)
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
+
 // Sends what the batch holds; caller holds send_lock
 static bool batch_flush(bb9780_io_t *s)
 {
@@ -414,17 +457,29 @@ static bool batch_put(bb9780_io_t *s, const uint8_t *msg, size_t len)
     return true;
 }
 
-// Sends a small message; caller holds send_lock
-static bool send_msg(bb9780_io_t *s, uint8_t type, const uint8_t *payload, size_t len)
+
+static inline void put_rect_header(uint8_t *p, int x, int y, int w, int h, int32_t enc)
 {
-    uint8_t buf[BB9780_HEADER_SIZE + 16];
-    bb9780_put_header(buf, type, (uint32_t)len);
-    memcpy(buf + BB9780_HEADER_SIZE, payload, len);
-    if (!send_all(s->client_fd, buf, BB9780_HEADER_SIZE + len)) {
+    put_u16(p, (uint16_t)x);
+    put_u16(p + 2, (uint16_t)y);
+    put_u16(p + 4, (uint16_t)w);
+    put_u16(p + 6, (uint16_t)h);
+    put_u32(p + 8, (uint32_t)enc);
+}
+
+// Sends a BB9780 extension message; caller holds send_lock, outside an update
+static bool send_ext(bb9780_io_t *s, uint8_t kind, const uint8_t *payload, size_t len)
+{
+    uint8_t buf[4 + 8];
+    buf[0] = BB9780_RFB_MSG;
+    buf[1] = kind;
+    put_u16(buf + 2, (uint16_t)len);
+    memcpy(buf + 4, payload, len);
+    if (!send_all(s->client_fd, buf, 4 + len)) {
         return false;
     }
     portENTER_CRITICAL(&s->mux);
-    s->stats.bytes_sent += BB9780_HEADER_SIZE + len;
+    s->stats.bytes_sent += 4 + len;
     portEXIT_CRITICAL(&s->mux);
     return true;
 }
@@ -432,13 +487,25 @@ static bool send_msg(bb9780_io_t *s, uint8_t type, const uint8_t *payload, size_
 // ---------------------------------------------------------------------------
 // Sender task
 
-// Encodes and sends one framebuffer rectangle as a TILE, and records it as
-// the phone's content. Takes fb_lock while encoding; the caller holds send_lock.
+// Rows per encoded strip of a box w pixels wide, so that a strip's raw
+// pixels fit in STRIP_BYTES: whole Hextile tile rows when possible
+static int strip_rows(const bb9780_io_t *s, int w)
+{
+    int rows = STRIP_BYTES / (w * (s->caps.pf.bpp / 8));
+    return rows >= 16 ? (rows & ~15) : MAX(rows, 1);
+}
+
+// Encodes one strip of the framebuffer in the viewer's format and best
+// encoding, adds it to the batch and records it as the viewer's content.
+// Holds fb_lock while encoding, so LVGL's draws wait at most one strip; the
+// caller holds send_lock.
 static bool send_box(bb9780_io_t *s, int x, int y, int w, int h)
 {
     const int W = s->cfg.width;
-    uint8_t *data = s->txbuf + TX_HEADER;
-    size_t raw = (size_t)w * h * 2;
+    const bb9780_pixfmt_t *pf = &s->caps.pf;
+    uint8_t *data = s->txbuf + RECT_HEADER;
+    int32_t enc = RFB_ENC_RAW;
+    size_t len = 0;
 
     xSemaphoreTake(s->fb_lock, portMAX_DELAY);
     bb9780_rect_t rect = {
@@ -446,253 +513,273 @@ static bool send_box(bb9780_io_t *s, int x, int y, int w, int h)
         .stride = W,
         .w = w,
         .h = h,
-        .big_endian = s->phone_big_endian,
-        .xor_mask = s->inverted ? 0xFFFF : 0,
+        .big_endian = pf->big_endian,
+        .xor_mask = s->upd_inverted ? 0xFFFF : 0,
     };
-    uint8_t enc = s->phone_pack ? BB9780_ENC_PACK : BB9780_ENC_RLE;
-    size_t len = s->phone_pack ? bb9780_pack_encode(&rect, s->pack_work, s->pack_px, data, raw - 1)
-                               : bb9780_rle_encode(&rect, data, raw - 1);
+    if (s->caps.pack && pf->rgb565) {
+        // The phone: pack tiles, length first; only if smaller than raw
+        len = bb9780_pack_encode(&rect, s->pack_work, s->pack_px, data + 4, (size_t)w * h * 2 - 1);
+        if (len > 0) {
+            put_u32(data, (uint32_t)len);
+            len += 4;
+            enc = BB9780_RFB_ENC_PACK;
+        }
+    }
+    else if (s->caps.hextile) {
+        len = bb9780_rfb_hextile(&rect, pf, data, s->txcap - RECT_HEADER);
+        enc = RFB_ENC_HEXTILE;
+    }
     if (len == 0) {
-        enc = BB9780_ENC_RAW;
-        len = bb9780_raw_encode(&rect, data);
+        len = pf->rgb565 ? bb9780_raw_encode(&rect, data) : bb9780_rfb_raw(&rect, pf, data);
+        enc = RFB_ENC_RAW;
     }
     for (int j = y; j < y + h; j++) {
         memcpy(s->shadow + (size_t)j * W + x, s->fb + (size_t)j * W + x, (size_t)w * 2);
     }
     xSemaphoreGive(s->fb_lock);
 
-    uint8_t *t = s->txbuf + BB9780_HEADER_SIZE;
-    bb9780_put_header(s->txbuf, BB9780_MSG_TILE, (uint32_t)(BB9780_TILE_HEADER_SIZE + len));
-    put_u16(t, (uint16_t)x);
-    put_u16(t + 2, (uint16_t)y);
-    put_u16(t + 4, (uint16_t)w);
-    put_u16(t + 6, (uint16_t)h);
-    t[8] = enc;
-    if (!batch_put(s, s->txbuf, TX_HEADER + len)) {
+    put_rect_header(s->txbuf, x, y, w, h, enc);
+    if (!batch_put(s, s->txbuf, RECT_HEADER + len)) {
         return false;
     }
     portENTER_CRITICAL(&s->mux);
-    s->stats.bytes_sent += TX_HEADER + len;
+    s->stats.bytes_sent += RECT_HEADER + len;
     s->stats.tiles_sent++;
     portEXIT_CRITICAL(&s->mux);
     return true;
 }
 
-// Sends cells [c0, c1] of cell row r. Whole if `full`; otherwise each group
-// of adjacent cells with changes becomes one tile covering just the changed
-// pixels. Returns the number of tiles sent, or -1 on a socket error. The
-// caller holds send_lock.
-static int send_run(bb9780_io_t *s, int r, int c0, int c1, bool full)
+// Collects the update's changed areas into s->boxes. Whole runs of dirty
+// cells if `full`; otherwise each group of adjacent cells with changes becomes
+// one box around just the changed pixels. Returns the number of boxes.
+static int collect_boxes(bb9780_io_t *s, bool full)
 {
     const int W = s->cfg.width, H = s->cfg.height;
-    const int y0 = r * CELL_H, y1 = MIN(y0 + CELL_H, H) - 1;
-    bb9780_box_t boxes[32];
     int n = 0;
-
-    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
-    // Clear the cells first: a draw that lands after this point marks them again
-    uint32_t bits = (c1 - c0 == 31) ? 0xFFFFFFFFu : (((1u << (c1 - c0 + 1)) - 1) << c0);
-    s->dirty[r] &= ~bits;
-    if (full) {
-        boxes[n++] = (bb9780_box_t){c0 * CELL_W, y0, MIN((c1 + 1) * CELL_W, W) - 1, y1};
-    }
-    else {
+    for (int r = 0; r < s->rows; r++) {
+        const int y0 = r * CELL_H, y1 = MIN(y0 + CELL_H, H) - 1;
+        const uint32_t cells = s->upd_dirty[r];
         bool open = false; // the last box can still grow into the next cell
-        for (int c = c0; c <= c1; c++) {
-            bb9780_box_t b = {c * CELL_W, y0, MIN((c + 1) * CELL_W, W) - 1, y1};
-            if (!bb9780_diff_box(s->fb, s->shadow, W, &b)) {
+        xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+        for (int c = 0; c < s->cols; c++) {
+            if (!(cells & (1u << c))) {
                 open = false;
                 continue;
             }
+            bb9780_box_t b = {c * CELL_W, y0, MIN((c + 1) * CELL_W, W) - 1, y1};
+            if (!full && !bb9780_diff_box(s->fb, s->shadow, W, &b)) {
+                open = false; // redrawn identically: nothing to send
+                continue;
+            }
             if (open) {
-                bb9780_box_t *u = &boxes[n - 1];
+                bb9780_box_t *u = &s->boxes[n - 1];
                 u->x1 = b.x1;
                 u->y0 = MIN(u->y0, b.y0);
                 u->y1 = MAX(u->y1, b.y1);
             }
             else {
-                boxes[n++] = b;
+                s->boxes[n++] = b;
                 open = true;
             }
         }
-    }
-    xSemaphoreGive(s->fb_lock);
-
-    // Encode each box from the framebuffer as it is now: newer pixels are fine
-    for (int i = 0; i < n; i++) {
-        const bb9780_box_t *b = &boxes[i];
-        if (!send_box(s, b->x0, b->y0, b->x1 - b->x0 + 1, b->y1 - b->y0 + 1)) {
-            return -1;
-        }
+        xSemaphoreGive(s->fb_lock);
     }
     return n;
 }
 
-// Looks for scrolled content in the dirty area and, if some moved, tells the
-// phone to move the pixels it already has; the tiles that follow then only
-// fix what the move didn't. Returns false on a socket error. The caller
-// holds send_lock.
-static bool send_move(bb9780_io_t *s)
+// Looks for scrolled content in the update's changed area. If some moved, the viewer's
+// copy (shadow) is moved too and the destination marked for checking, and
+// *m says what to CopyRect. The caller holds send_lock.
+static bool find_move(bb9780_io_t *s, bb9780_move_t *m)
+{
+    const bb9780_box_t *a = &s->upd_area;
+    if ((a->x1 - a->x0 + 1) * (a->y1 - a->y0 + 1) < MOVE_MIN_AREA) {
+        return false;
+    }
+    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+    bool found = bb9780_find_move(s->fb, s->shadow, s->cfg.width, a, s->move_work, m);
+    xSemaphoreGive(s->fb_lock);
+    if (found) {
+        bb9780_apply_move(s->shadow, s->cfg.width, m);
+        mark_cells(s->upd_dirty, m->dx, m->dy, m->dx + m->w - 1, m->dy + m->h - 1);
+    }
+    return found;
+}
+
+// Takes this update's dirty cells (cleared, so draws after this mark them
+// again for the next update) and their bounding box. The move search and the
+// encoders then read the framebuffer under fb_lock one step (search, cell
+// row, strip) at a time; pixels drawn meanwhile are fine, as their cells are
+// marked again. Returns false if nothing changed.
+static bool take_changes(bb9780_io_t *s, bool *full)
 {
     const int W = s->cfg.width, H = s->cfg.height;
-    bb9780_move_t m;
-    bool found = false;
-
-    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
-    // Bounding box of the dirty cells
     int r0 = -1, r1 = -1, c0 = 32, c1 = -1;
+    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+    *full = !s->shadow_valid;
+    s->shadow_valid = true;
+    s->upd_inverted = s->inverted;
     for (int r = 0; r < s->rows; r++) {
-        if (s->dirty[r]) {
+        const uint32_t d = s->dirty[r];
+        s->upd_dirty[r] = d;
+        s->dirty[r] = 0;
+        if (d) {
             r0 = r0 < 0 ? r : r0;
             r1 = r;
-            c0 = MIN(c0, __builtin_ctz(s->dirty[r]));
-            c1 = MAX(c1, 31 - __builtin_clz(s->dirty[r]));
+            c0 = MIN(c0, __builtin_ctz(d));
+            c1 = MAX(c1, 31 - __builtin_clz(d));
         }
     }
-    bb9780_box_t area = {c0 * CELL_W, r0 * CELL_H, MIN((c1 + 1) * CELL_W, W) - 1, MIN((r1 + 1) * CELL_H, H) - 1};
-    if (r0 >= 0 && (area.x1 - area.x0 + 1) * (area.y1 - area.y0 + 1) >= MOVE_MIN_AREA) {
-        int64_t t0 = esp_timer_get_time();
-        found = bb9780_find_move(s->fb, s->shadow, W, &area, s->move_work, &m);
-        if (found) {
-            // The phone's copy moves too; its whole destination needs checking for leftovers
-            bb9780_apply_move(s->shadow, W, &m);
-            mark_dirty(s, m.dx, m.dy, m.dx + m.w - 1, m.dy + m.h - 1);
-        }
-        ESP_LOGD(TAG, "move search over %dx%d: %s in %d us", area.x1 - area.x0 + 1, area.y1 - area.y0 + 1,
-                 found ? "found" : "none", (int)(esp_timer_get_time() - t0));
+    if (r0 >= 0) {
+        bb9780_box_t a = {c0 * CELL_W, r0 * CELL_H, MIN((c1 + 1) * CELL_W, W) - 1, MIN((r1 + 1) * CELL_H, H) - 1};
+        s->upd_area = a;
     }
     xSemaphoreGive(s->fb_lock);
-    if (!found) {
+    return r0 >= 0;
+}
+
+// Sends one FramebufferUpdate with everything that changed: a CopyRect for
+// scrolled content first, then the changed areas. *sent is false if nothing
+// changed. Returns false on a socket error. The caller holds send_lock.
+static bool send_update(bb9780_io_t *s, bool *sent)
+{
+    *sent = false;
+    bool full;
+    if (!take_changes(s, &full)) {
         return true;
     }
 
-    uint8_t msg[BB9780_HEADER_SIZE + 12];
-    bb9780_put_header(msg, BB9780_MSG_MOVE, 12);
-    const int v[6] = {m.sx, m.sy, m.w, m.h, m.dx, m.dy};
-    for (int k = 0; k < 6; k++) {
-        put_u16(msg + BB9780_HEADER_SIZE + 2 * k, (uint16_t)v[k]);
+    bb9780_move_t m;
+    bool moved = !full && s->caps.copyrect && find_move(s, &m);
+    int n = collect_boxes(s, full);
+    if (!moved && n == 0) {
+        return true;
     }
-    if (!batch_put(s, msg, sizeof msg)) {
+
+    int rects = moved ? 1 : 0;
+    for (int i = 0; i < n; i++) {
+        const bb9780_box_t *b = &s->boxes[i];
+        const int rows = strip_rows(s, b->x1 - b->x0 + 1);
+        rects += (b->y1 - b->y0 + rows) / rows;
+    }
+    uint8_t hdr[4] = {RFB_FB_UPDATE, 0};
+    put_u16(hdr + 2, (uint16_t)rects);
+    if (!batch_put(s, hdr, sizeof hdr)) {
         return false;
     }
-    portENTER_CRITICAL(&s->mux);
-    s->stats.bytes_sent += sizeof msg;
-    s->stats.moves_sent++;
-    portEXIT_CRITICAL(&s->mux);
-    return true;
-}
-
-// Sends every dirty area once, then SYNC. Returns false on a socket error.
-static bool send_dirty(bb9780_io_t *s)
-{
-    bool any = false;
-    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
-    bool full = !s->shadow_valid;
-    s->shadow_valid = true;
-    xSemaphoreGive(s->fb_lock);
-    portENTER_CRITICAL(&s->mux);
-    uint64_t bytes_before = s->stats.bytes_sent;
-    uint32_t moves_before = s->stats.moves_sent;
-    portEXIT_CRITICAL(&s->mux);
-    if (!full && s->phone_moves && !send_move(s)) {
-        return false;
-    }
-    for (int r = 0; r < s->rows; r++) {
-        // Snapshot the row; areas dirtied while sending wait for the next batch
-        xSemaphoreTake(s->fb_lock, portMAX_DELAY);
-        uint32_t snap = s->dirty[r];
-        xSemaphoreGive(s->fb_lock);
-
-        // Each run of adjacent dirty cells becomes one tile
-        for (int c = 0; c < s->cols; c++) {
-            if (!(snap & (1u << c))) {
-                continue;
-            }
-            int c1 = c;
-            while (c1 + 1 < s->cols && (snap & (1u << (c1 + 1)))) {
-                c1++;
-            }
-            int tiles = send_run(s, r, c, c1, full);
-            if (tiles < 0) {
-                return false;
-            }
-            any |= tiles > 0; // cells LVGL redrew identically need no frame at all
-            c = c1;
-        }
-    }
-    // A move alone (content scrolled exactly) is a frame too
-    portENTER_CRITICAL(&s->mux);
-    any |= s->stats.moves_sent != moves_before;
-    portEXIT_CRITICAL(&s->mux);
-    if (any) {
-        // SYNC ends the frame; the phone ACKs it with the same sequence number
-        uint8_t sync[BB9780_HEADER_SIZE + 4];
-        uint32_t seq = ++s->frame_seq;
-        bb9780_put_header(sync, BB9780_MSG_SYNC, 4);
-        put_u32(sync + BB9780_HEADER_SIZE, seq);
-        if (!batch_put(s, sync, sizeof sync)) {
+    if (moved) {
+        uint8_t r[RECT_HEADER + 4];
+        put_rect_header(r, m.dx, m.dy, m.w, m.h, RFB_ENC_COPYRECT);
+        put_u16(r + RECT_HEADER, (uint16_t)m.sx);
+        put_u16(r + RECT_HEADER + 2, (uint16_t)m.sy);
+        if (!batch_put(s, r, sizeof r)) {
             return false;
         }
-        int64_t now = esp_timer_get_time();
-        portENTER_CRITICAL(&s->mux);
-        s->stats.syncs_sent++;
-        s->stats.bytes_sent += sizeof sync;
-        uint32_t bytes = (uint32_t)(s->stats.bytes_sent - bytes_before);
-        s->frame_sent_us[seq % MAX_FRAMES_IN_FLIGHT] = now;
-        s->frame_bytes[seq % MAX_FRAMES_IN_FLIGHT] = bytes;
-        s->last_frame_us = now;
-        if (s->frame_acks) {
-            s->frames_in_flight++;
-            s->bytes_in_flight += bytes;
-        }
-        portEXIT_CRITICAL(&s->mux);
     }
+    // Each box in strips, so encoder buffers stay small
+    for (int i = 0; i < n; i++) {
+        const bb9780_box_t *b = &s->boxes[i];
+        const int w = b->x1 - b->x0 + 1, rows = strip_rows(s, w);
+        for (int y = b->y0; y <= b->y1; y += rows) {
+            if (!send_box(s, b->x0, y, w, MIN(rows, b->y1 - y + 1))) {
+                return false;
+            }
+        }
+    }
+    portENTER_CRITICAL(&s->mux);
+    s->stats.bytes_sent += sizeof hdr + (moved ? RECT_HEADER + 4 : 0);
+    s->stats.syncs_sent++;
+    s->stats.moves_sent += moved ? 1 : 0;
+    portEXIT_CRITICAL(&s->mux);
+    *sent = true;
     return batch_flush(s);
 }
 
-// Sends up to `n` bytes of speed-test filler as FILL messages (sender task: txbuf is free here)
-static bool send_fill(bb9780_io_t *s, uint32_t n)
+static bool same_format(const bb9780_pixfmt_t *a, const bb9780_pixfmt_t *b)
 {
-    const size_t piece_max = MIN(s->txcap - BB9780_HEADER_SIZE, (size_t)4096);
-    memset(s->txbuf + BB9780_HEADER_SIZE, 0, piece_max);
-    while (n > 0) {
-        size_t piece = MIN(n, piece_max);
-        bb9780_put_header(s->txbuf, BB9780_MSG_FILL, (uint32_t)piece);
-        if (!send_all(s->client_fd, s->txbuf, BB9780_HEADER_SIZE + piece)) {
-            return false;
-        }
-        n -= piece;
-        portENTER_CRITICAL(&s->mux);
-        s->stats.bytes_sent += BB9780_HEADER_SIZE + piece;
-        portEXIT_CRITICAL(&s->mux);
-    }
-    return true;
+    return a->bpp == b->bpp && a->big_endian == b->big_endian && a->rmax == b->rmax && a->gmax == b->gmax &&
+           a->bmax == b->bmax && a->rshift == b->rshift && a->gshift == b->gshift && a->bshift == b->bshift;
 }
 
-// Whether the phone has room for another frame; gives up on an ACK lost for too long
-static bool frame_window_open(bb9780_io_t *s, int64_t now)
+// Takes on the viewer's latest pixel format and encodings (sender task, send_lock held)
+static void apply_caps(bb9780_io_t *s)
 {
     portENTER_CRITICAL(&s->mux);
-    bool open = s->frames_in_flight == 0 ||
-                (s->frames_in_flight < MAX_FRAMES_IN_FLIGHT && s->bytes_in_flight < MAX_BYTES_IN_FLIGHT);
-    bool stale = !open && now - s->last_frame_us > ACK_TIMEOUT_US;
-    if (stale) {
-        s->frames_in_flight = 0;
-        s->bytes_in_flight = 0;
-        open = true;
+    bool changed = s->caps_changed;
+    bool new_format = changed && !same_format(&s->caps.pf, &s->caps_next.pf);
+    bool ext_now = changed && s->caps_next.ext && !s->caps.ext;
+    if (changed) {
+        s->caps = s->caps_next;
+        s->caps_changed = false;
+    }
+    if (ext_now) {
+        s->nav_mode_changed = true; // the phone learns the mode
     }
     portEXIT_CRITICAL(&s->mux);
-    if (stale) {
-        ESP_LOGW(TAG, "no frame ACK for %d s, sending anyway", (int)(ACK_TIMEOUT_US / 1000000));
+    if (new_format || ext_now) {
+        xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+        if (new_format) {
+            mark_all_dirty(s); // the viewer's copy was in the old format
+        }
+        if (ext_now) {
+            s->state_changed = true;
+        }
+        xSemaphoreGive(s->fb_lock);
     }
-    return open;
+    if (changed) {
+        ESP_LOGI(TAG, "viewer wants %u bpp%s%s%s%s%s", s->caps.pf.bpp, s->caps.pf.rgb565 ? " RGB565" : "",
+                 s->caps.pack ? ", pack" : (s->caps.hextile ? ", hextile" : ", raw"),
+                 s->caps.copyrect ? ", copyrect" : "", s->caps.ext ? ", BB9780 extensions" : "",
+                 s->caps.pf.big_endian ? ", big-endian" : "");
+    }
+}
+
+// The phone's extension messages: display state, trackpad mode, pings (send_lock held)
+static bool send_ext_state(bb9780_io_t *s, int64_t now)
+{
+    xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+    bool state_changed = s->state_changed;
+    uint8_t state = s->display_on ? BB9780_STATE_DISPLAY_ON : 0;
+    s->state_changed = false;
+    xSemaphoreGive(s->fb_lock);
+    if (state_changed && !send_ext(s, BB9780_EXT_STATE, &state, 1)) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s->mux);
+    bool mode_changed = s->nav_mode_changed;
+    // Keys mode is encoder mode on the phone
+    uint8_t mode = s->nav_mode == ESP_LCD_BB9780_NAV_POINTER ? BB9780_NAV_MODE_POINTER : BB9780_NAV_MODE_ENCODER;
+    s->nav_mode_changed = false;
+    portEXIT_CRITICAL(&s->mux);
+    if (mode_changed && !send_ext(s, BB9780_EXT_NAV_MODE, &mode, 1)) {
+        return false;
+    }
+
+    // Answer the phone's ping, and ping it to measure latency and keep the link alive
+    uint8_t p[4];
+    if (s->pong_pending) {
+        put_u32(p, s->pong_token);
+        s->pong_pending = false;
+        if (!send_ext(s, BB9780_EXT_PONG, p, 4)) {
+            return false;
+        }
+    }
+    if (now - s->last_ping_us >= PING_INTERVAL_US) {
+        s->last_ping_us = now;
+        put_u32(p, (uint32_t)(now / 1000)); // token: the send time, for the round trip
+        if (!send_ext(s, BB9780_EXT_PING, p, 4)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void sender_task(void *arg)
 {
     bb9780_io_t *s = arg;
     while (!s->stop) {
-        // Wake on a change, or every 500 ms for pings
+        // Wake on a change or a request, or every 500 ms for pings
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) > 0) {
             vTaskDelay(pdMS_TO_TICKS(COALESCE_MS));
             ulTaskNotifyTake(pdTRUE, 0);
@@ -703,64 +790,28 @@ static void sender_task(void *arg)
             xSemaphoreGive(s->send_lock);
             continue;
         }
-        bool ok = true;
         int64_t now = esp_timer_get_time();
+        apply_caps(s);
+        bool ok = !s->caps.ext || send_ext_state(s, now);
 
-        // Display on/off state
-        xSemaphoreTake(s->fb_lock, portMAX_DELAY);
-        bool state_changed = s->state_changed;
-        uint8_t state = s->display_on ? BB9780_STATE_DISPLAY_ON : 0;
-        s->state_changed = false;
-        xSemaphoreGive(s->fb_lock);
-        if (state_changed) {
-            ok = send_msg(s, BB9780_MSG_STATE, &state, 1);
-        }
-
-        // Trackpad mode
+        // An update only when the viewer has asked for one: changes made meanwhile merge
         portENTER_CRITICAL(&s->mux);
-        bool mode_changed = s->nav_mode_changed;
-        // Keys mode is encoder mode on the phone
-        uint8_t mode = s->nav_mode == ESP_LCD_BB9780_NAV_POINTER ? BB9780_NAV_MODE_POINTER : BB9780_NAV_MODE_ENCODER;
-        s->nav_mode_changed = false;
+        bool asked = s->requests > 0;
         portEXIT_CRITICAL(&s->mux);
-        if (ok && mode_changed) {
-            ok = send_msg(s, BB9780_MSG_NAV_MODE, &mode, 1);
-        }
-
-        // Answer the phone's ping, and ping it to measure latency and keep the link alive
-        if (ok && s->pong_pending) {
-            uint8_t p[4];
-            put_u32(p, s->pong_token);
-            s->pong_pending = false;
-            ok = send_msg(s, BB9780_MSG_PONG, p, 4);
-        }
-        if (ok && now - s->last_ping_us >= PING_INTERVAL_US) {
-            uint8_t p[4];
-            s->last_ping_us = now;
-            put_u32(p, (uint32_t)(now / 1000)); // token: the send time, for the round trip
-            ok = send_msg(s, BB9780_MSG_PING, p, 4);
-        }
-
-        // Frames wait while the phone is behind, so changes merge instead of queueing up
-        if (ok && frame_window_open(s, now)) {
-            ok = send_dirty(s);
-        }
-
-        // Speed test: filler in 16 KiB slices, so pings and frames still get through
-        portENTER_CRITICAL(&s->mux);
-        uint32_t fill = MIN(s->fill_left, 16384u);
-        s->fill_left -= fill;
-        bool more_fill = s->fill_left > 0;
-        portEXIT_CRITICAL(&s->mux);
-        if (ok && fill > 0) {
-            ok = send_fill(s, fill);
-            if (more_fill) {
-                xTaskNotifyGive(xTaskGetCurrentTaskHandle());
+        if (ok && asked) {
+            bool sent;
+            ok = send_update(s, &sent);
+            if (ok && sent) {
+                portENTER_CRITICAL(&s->mux);
+                s->requests--;
+                s->awaiting_request = true;
+                s->update_sent_us = now;
+                portEXIT_CRITICAL(&s->mux);
             }
         }
         if (!ok) {
             // The server task notices the shut-down socket and cleans up
-            ESP_LOGW(TAG, "send failed (errno %d), dropping the phone", errno);
+            ESP_LOGW(TAG, "send failed (errno %d), dropping the viewer", errno);
             shutdown(s->client_fd, SHUT_RDWR);
         }
         xSemaphoreGive(s->send_lock);
@@ -860,6 +911,7 @@ static void add_nav(bb9780_io_t *s, int16_t dx, int16_t dy, bool pressed)
     }
 }
 
+
 static void drop_client(bb9780_io_t *s)
 {
     int fd = s->client_fd;
@@ -875,141 +927,219 @@ static void drop_client(bb9780_io_t *s)
     portENTER_CRITICAL(&s->mux);
     s->stats.connected = false;
     s->stats.rtt_ms = 0;
+    s->requests = 0;
     bool enter_down = release_inputs_locked(s);
     portEXIT_CRITICAL(&s->mux);
     if (enter_down) {
         queue_key(s, BB9780_KEY_ENTER, false);
     }
     s->rxlen = 0;
-    ESP_LOGI(TAG, "phone disconnected");
+    s->skip_left = 0;
+    s->enc_left = 0;
+    ESP_LOGI(TAG, "viewer disconnected");
     if (s->cfg.on_connection) {
         s->cfg.on_connection(&s->base, false, s->cfg.user_ctx);
     }
 }
 
-// Reads HELLO from a new connection and makes it the active phone
+// RFB 3.8 failure: u32 1, then the reason
+static void send_failure(int fd, const char *reason)
+{
+    uint8_t b[8];
+    size_t n = strlen(reason);
+    put_u32(b, 1);
+    put_u32(b + 4, (uint32_t)n);
+    send_all(fd, b, sizeof b);
+    send_all(fd, (const uint8_t *)reason, n);
+}
+
+// The VNC handshake up to ServerInit, on the server task (sends and receives
+// time out after 3 s). Returns false, with the reason logged, if the viewer
+// can't be used.
+static bool handshake(bb9780_io_t *s, int fd, const char *addr, int *minor_out)
+{
+    static const char version[] = "RFB 003.008\n";
+    uint8_t v[12];
+    if (!send_all(fd, (const uint8_t *)version, 12) || !recv_all(fd, v, sizeof v) ||
+        memcmp(v, "RFB ", 4) != 0) {
+        ESP_LOGW(TAG, "%s: not a VNC viewer", addr);
+        return false;
+    }
+    int major = (v[4] - '0') * 100 + (v[5] - '0') * 10 + (v[6] - '0');
+    int minor = (v[8] - '0') * 100 + (v[9] - '0') * 10 + (v[10] - '0');
+    // 3.8 and later speak 3.8; 3.7 is 3.7; anything older is treated as 3.3
+    minor = (major > 3 || minor >= 8) ? 8 : (minor == 7 ? 7 : 3);
+    *minor_out = minor;
+
+    // Security: a VNC password if one is set, else none
+    bool auth = s->cfg.password && s->cfg.password[0];
+    uint8_t type = auth ? RFB_SEC_VNC : RFB_SEC_NONE;
+    if (minor >= 7) {
+        uint8_t offer[2] = {1, type}, chosen;
+        if (!send_all(fd, offer, sizeof offer) || !recv_all(fd, &chosen, 1)) {
+            return false;
+        }
+        if (chosen != type) {
+            ESP_LOGW(TAG, "%s: asked for security type %u", addr, chosen);
+            if (minor == 8) {
+                send_failure(fd, "unsupported security type");
+            }
+            return false;
+        }
+    }
+    else {
+        uint8_t t[4];
+        put_u32(t, type);
+        if (!send_all(fd, t, sizeof t)) {
+            return false;
+        }
+    }
+    if (auth) {
+        uint8_t challenge[16], answer[16], expected[16];
+        esp_fill_random(challenge, sizeof challenge);
+        if (!send_all(fd, challenge, sizeof challenge) || !recv_all(fd, answer, sizeof answer)) {
+            return false;
+        }
+        bb9780_vnc_auth_response(s->cfg.password, challenge, expected);
+        uint8_t diff = 0;
+        for (int i = 0; i < 16; i++) {
+            diff |= answer[i] ^ expected[i];
+        }
+        if (diff) {
+            ESP_LOGW(TAG, "%s: wrong VNC password", addr);
+            vTaskDelay(pdMS_TO_TICKS(AUTH_FAIL_DELAY_MS));
+            if (minor == 8) {
+                send_failure(fd, "wrong password");
+            }
+            else {
+                uint8_t fail[4];
+                put_u32(fail, 1);
+                send_all(fd, fail, sizeof fail);
+            }
+            return false;
+        }
+    }
+    // SecurityResult: always in 3.8, after a password before that
+    if (minor == 8 || auth) {
+        uint8_t ok[4] = {0};
+        if (!send_all(fd, ok, sizeof ok)) {
+            return false;
+        }
+    }
+
+    // ClientInit (the shared flag doesn't matter: one viewer at a time, the newest wins), ServerInit
+    uint8_t shared;
+    const char *name = s->cfg.name ? s->cfg.name : "BB9780 LVGL";
+    size_t name_len = strlen(name);
+    uint8_t init[24];
+    put_u16(init, s->cfg.width);
+    put_u16(init + 2, s->cfg.height);
+    memcpy(init + 4, bb9780_native_pixfmt, 16);
+    put_u32(init + 20, (uint32_t)name_len);
+    return recv_all(fd, &shared, 1) && send_all(fd, init, sizeof init) &&
+           send_all(fd, (const uint8_t *)name, name_len);
+}
+
+// Runs the handshake on a new connection and makes it the active viewer
 static void start_session(bb9780_io_t *s, int fd, const char *addr)
 {
-    uint8_t hdr[BB9780_HEADER_SIZE], hello[6];
-    if (!recv_all(fd, hdr, sizeof hdr) || hdr[0] != BB9780_MSG_HELLO ||
-        ((uint32_t)hdr[1] << 16 | hdr[2] << 8 | hdr[3]) < sizeof hello || !recv_all(fd, hello, sizeof hello)) {
-        ESP_LOGW(TAG, "%s: no valid HELLO, closing", addr);
+    int minor;
+    if (!handshake(s, fd, addr, &minor)) {
         close(fd);
         return;
     }
-    // Skip any extra HELLO bytes a newer phone app sends
-    uint32_t extra = ((uint32_t)hdr[1] << 16 | hdr[2] << 8 | hdr[3]) - sizeof hello;
-    uint8_t junk[16];
-    while (extra > 0) {
-        size_t n = MIN(extra, sizeof junk);
-        if (!recv_all(fd, junk, n)) {
-            close(fd);
-            return;
-        }
-        extra -= n;
-    }
-    int screen_w = hello[1] << 8 | hello[2], screen_h = hello[3] << 8 | hello[4];
 
-    // Only one phone at a time: the newest wins (an old link may be half-dead)
+    // Only one viewer at a time: the newest wins (an old link may be half-dead)
     drop_client(s);
 
+    bb9780_pixfmt_t native;
+    bb9780_pixfmt_parse(bb9780_native_pixfmt, &native);
     xSemaphoreTake(s->send_lock, portMAX_DELAY);
     s->client_fd = fd;
-    s->phone_big_endian = hello[5] & BB9780_HELLO_BIG_ENDIAN;
-    s->frame_acks = hello[5] & BB9780_HELLO_FRAME_ACKS;
-    s->phone_moves = hello[5] & BB9780_HELLO_MOVES;
-    s->phone_pack = hello[5] & BB9780_HELLO_PACK;
     s->batch_len = 0;
+    s->caps = (client_caps_t){.pf = native}; // until SetPixelFormat and SetEncodings: raw, native format
     portENTER_CRITICAL(&s->mux);
-    s->frames_in_flight = 0;
-    s->bytes_in_flight = 0;
-    s->fill_left = 0;
+    s->caps_next = s->caps;
+    s->caps_changed = false;
+    s->requests = 0;
+    s->awaiting_request = false;
     portEXIT_CRITICAL(&s->mux);
     s->pong_pending = false;
     s->last_ping_us = 0;
-    uint8_t w[5] = {BB9780_PROTO_VERSION};
-    put_u16(w + 1, s->cfg.width);
-    put_u16(w + 3, s->cfg.height);
-    bool ok = send_msg(s, BB9780_MSG_WELCOME, w, sizeof w);
 
-    // The phone starts blank: send the display state and every pixel
+    // The viewer starts blank: everything goes out with the first update
     xSemaphoreTake(s->fb_lock, portMAX_DELAY);
     s->state_changed = true;
     mark_all_dirty(s);
+    xSemaphoreGive(s->fb_lock);
     portENTER_CRITICAL(&s->mux);
     s->nav_mode_changed = true;
     portEXIT_CRITICAL(&s->mux);
-    xSemaphoreGive(s->fb_lock);
     xSemaphoreGive(s->send_lock);
-    if (!ok) {
-        drop_client(s);
-        return;
-    }
 
     s->last_rx_us = esp_timer_get_time();
     portENTER_CRITICAL(&s->mux);
     s->stats.connected = true;
     s->stats.connections++;
     portEXIT_CRITICAL(&s->mux);
-    ESP_LOGI(TAG, "phone %s connected: screen %dx%d, %s-endian pixels%s%s%s", addr, screen_w, screen_h,
-             s->phone_big_endian ? "big" : "little", s->frame_acks ? ", frame ACKs" : "",
-             s->phone_moves ? ", moves" : "", s->phone_pack ? ", pack tiles" : "");
-    xTaskNotifyGive(s->sender_task);
+    ESP_LOGI(TAG, "viewer %s connected (RFB 3.%d%s)", addr, minor,
+             s->cfg.password && s->cfg.password[0] ? ", password" : "");
     if (s->cfg.on_connection) {
         s->cfg.on_connection(&s->base, true, s->cfg.user_ctx);
     }
 }
 
-// Handles one complete message from the phone
-static void handle_msg(bb9780_io_t *s, uint8_t type, const uint8_t *p, uint32_t len)
+// Remembers one SetEncodings entry
+static void note_encoding(client_caps_t *c, int32_t enc)
 {
-    switch (type) {
-    case BB9780_MSG_POINTER:
-        if (len >= 5) {
-            set_pointer(s, (uint16_t)(p[0] << 8 | p[1]), (uint16_t)(p[2] << 8 | p[3]), p[4] != 0);
-        }
+    switch (enc) {
+    case BB9780_RFB_ENC_PACK:
+        c->pack = true;
         break;
-    case BB9780_MSG_NAV:
+    case RFB_ENC_HEXTILE:
+        c->hextile = true;
+        break;
+    case RFB_ENC_COPYRECT:
+        c->copyrect = true;
+        break;
+    case BB9780_RFB_PSEUDO_EXT:
+        c->ext = true;
+        break;
+    default:
+        break; // others are ours to ignore
+    }
+}
+
+// The whole SetEncodings list is in: the sender uses it from its next round
+static void encodings_done(bb9780_io_t *s)
+{
+    portENTER_CRITICAL(&s->mux);
+    s->caps_next.pack = s->enc_build.pack;
+    s->caps_next.hextile = s->enc_build.hextile;
+    s->caps_next.copyrect = s->enc_build.copyrect;
+    s->caps_next.ext = s->enc_build.ext;
+    s->caps_changed = true;
+    portEXIT_CRITICAL(&s->mux);
+    xTaskNotifyGive(s->sender_task);
+}
+
+// A BB9780 extension message from the phone
+static void handle_ext(bb9780_io_t *s, uint8_t kind, const uint8_t *p, size_t len)
+{
+    switch (kind) {
+    case BB9780_EXT_NAV:
         if (len >= 5) {
             add_nav(s, (int16_t)(p[0] << 8 | p[1]), (int16_t)(p[2] << 8 | p[3]), p[4] & BB9780_NAV_PRESSED);
         }
         break;
-    case BB9780_MSG_KEY:
-        if (len >= 5) {
-            queue_key(s, get_u32(p), p[4] != 0);
-        }
-        break;
-    case BB9780_MSG_ACK:
-        if (len >= 4) {
-            uint32_t seq = get_u32(p);
-            int64_t now = esp_timer_get_time();
-            portENTER_CRITICAL(&s->mux);
-            if (s->frames_in_flight > 0 && s->frame_seq - seq < MAX_FRAMES_IN_FLIGHT) {
-                s->frames_in_flight--;
-                uint32_t bytes = s->frame_bytes[seq % MAX_FRAMES_IN_FLIGHT];
-                s->bytes_in_flight -= MIN(bytes, s->bytes_in_flight);
-                s->stats.frame_ms = (uint32_t)((now - s->frame_sent_us[seq % MAX_FRAMES_IN_FLIGHT]) / 1000);
-            }
-            portEXIT_CRITICAL(&s->mux);
-            xTaskNotifyGive(s->sender_task); // room for the next frame
-        }
-        break;
-    case BB9780_MSG_SPEEDTEST:
-        if (len >= 4) {
-            portENTER_CRITICAL(&s->mux);
-            s->fill_left = MIN(get_u32(p), 8u << 20);
-            portEXIT_CRITICAL(&s->mux);
-            xTaskNotifyGive(s->sender_task);
-        }
-        break;
-    case BB9780_MSG_PING:
+    case BB9780_EXT_PING:
         if (len >= 4) {
             s->pong_token = get_u32(p);
             s->pong_pending = true;
             xTaskNotifyGive(s->sender_task);
         }
         break;
-    case BB9780_MSG_PONG:
+    case BB9780_EXT_PONG:
         // The token is the send time in ms, so even a PONG that comes back after the next ping gives a round trip
         if (len >= 4) {
             uint32_t rtt = (uint32_t)(esp_timer_get_time() / 1000) - get_u32(p);
@@ -1021,35 +1151,161 @@ static void handle_msg(bb9780_io_t *s, uint8_t type, const uint8_t *p, uint32_t 
         }
         break;
     default:
-        break; // unknown messages are skipped, for newer phone apps
+        break; // unknown kinds are skipped, for newer phone apps
     }
 }
 
-// Reads what the phone sent and handles every complete message
+// Size of the message starting at p, or 0 if more bytes are needed to know,
+// or SIZE_MAX for a message type we don't know (it can't be skipped)
+static size_t message_size(const uint8_t *p, size_t avail)
+{
+    switch (p[0]) {
+    case RFB_SET_PIXEL_FORMAT:
+        return 20;
+    case RFB_SET_ENCODINGS:
+        return 4; // the entries follow, read as they come
+    case RFB_UPDATE_REQUEST:
+        return 10;
+    case RFB_KEY_EVENT:
+        return 8;
+    case RFB_POINTER_EVENT:
+        return 6;
+    case RFB_CUT_TEXT:
+        return 8; // the text follows, skipped
+    case BB9780_RFB_MSG: {
+        if (avail < 4) {
+            return 0;
+        }
+        size_t len = (size_t)(p[2] << 8 | p[3]);
+        return len <= MAX_EXT_PAYLOAD ? 4 + len : 4; // longer ones: the payload is skipped
+    }
+    default:
+        return SIZE_MAX;
+    }
+}
+
+// Handles one complete message; false if the viewer was dropped
+static bool handle_msg(bb9780_io_t *s, const uint8_t *p, size_t len)
+{
+    switch (p[0]) {
+    case RFB_SET_PIXEL_FORMAT: {
+        bb9780_pixfmt_t pf;
+        if (!bb9780_pixfmt_parse(p + 4, &pf)) {
+            ESP_LOGW(TAG, "viewer wants a colour map or %u bpp, which aren't supported", p[4]);
+            drop_client(s);
+            return false;
+        }
+        portENTER_CRITICAL(&s->mux);
+        s->caps_next.pf = pf;
+        s->caps_changed = true;
+        portEXIT_CRITICAL(&s->mux);
+        xTaskNotifyGive(s->sender_task);
+        break;
+    }
+    case RFB_SET_ENCODINGS:
+        s->enc_build = (client_caps_t){0};
+        s->enc_left = (uint32_t)(p[2] << 8 | p[3]);
+        if (s->enc_left == 0) {
+            encodings_done(s);
+        }
+        break;
+    case RFB_UPDATE_REQUEST: {
+        // Not incremental: the viewer wants everything, changed or not
+        if (!p[1]) {
+            xSemaphoreTake(s->fb_lock, portMAX_DELAY);
+            mark_all_dirty(s);
+            xSemaphoreGive(s->fb_lock);
+        }
+        int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&s->mux);
+        s->requests = MIN(s->requests + 1, MAX_REQUESTS);
+        if (s->awaiting_request) {
+            s->awaiting_request = false;
+            s->stats.frame_ms = (uint32_t)((now - s->update_sent_us) / 1000);
+        }
+        portEXIT_CRITICAL(&s->mux);
+        xTaskNotifyGive(s->sender_task);
+        break;
+    }
+    case RFB_KEY_EVENT: {
+        uint32_t key = bb9780_keysym_to_key(get_u32(p + 4));
+        if (key) {
+            queue_key(s, key, p[1] != 0);
+        }
+        break;
+    }
+    case RFB_POINTER_EVENT:
+        set_pointer(s, (uint16_t)(p[2] << 8 | p[3]), (uint16_t)(p[4] << 8 | p[5]), p[1] & 1); // left button = touch
+        break;
+    case RFB_CUT_TEXT:
+        s->skip_left = get_u32(p + 4); // the viewer's clipboard: not used
+        break;
+    case BB9780_RFB_MSG: {
+        size_t n = (size_t)(p[2] << 8 | p[3]);
+        if (len == 4 && n > 0) {
+            s->skip_left = (uint32_t)n;
+        }
+        else {
+            handle_ext(s, p[1], p + 4, n);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return true;
+}
+
+// Reads what the viewer sent and handles every complete message
 static void read_client(bb9780_io_t *s)
 {
-    ssize_t n = recv(s->client_fd, s->rxbuf + s->rxlen, sizeof s->rxbuf - s->rxlen, 0);
-    if (n <= 0) {
+    ssize_t got = recv(s->client_fd, s->rxbuf + s->rxlen, sizeof s->rxbuf - s->rxlen, 0);
+    if (got <= 0) {
         drop_client(s);
         return;
     }
-    s->rxlen += (size_t)n;
+    s->rxlen += (size_t)got;
     s->last_rx_us = esp_timer_get_time();
 
     size_t off = 0;
-    while (s->rxlen - off >= BB9780_HEADER_SIZE) {
-        const uint8_t *h = s->rxbuf + off;
-        uint32_t len = (uint32_t)h[1] << 16 | h[2] << 8 | h[3];
-        if (len > sizeof s->rxbuf - BB9780_HEADER_SIZE) {
-            ESP_LOGW(TAG, "oversized message 0x%02x (%" PRIu32 " bytes), dropping the phone", h[0], len);
+    while (off < s->rxlen) {
+        const uint8_t *p = s->rxbuf + off;
+        size_t avail = s->rxlen - off;
+        if (s->skip_left > 0) {
+            size_t k = MIN(avail, (size_t)s->skip_left);
+            off += k;
+            s->skip_left -= (uint32_t)k;
+            continue;
+        }
+        if (s->enc_left > 0) {
+            // SetEncodings entries: as many as have arrived
+            size_t k = MIN(avail / 4, (size_t)s->enc_left);
+            if (k == 0) {
+                break;
+            }
+            for (size_t i = 0; i < k; i++) {
+                note_encoding(&s->enc_build, (int32_t)get_u32(p + 4 * i));
+            }
+            off += 4 * k;
+            s->enc_left -= (uint32_t)k;
+            if (s->enc_left == 0) {
+                encodings_done(s);
+            }
+            continue;
+        }
+        size_t need = message_size(p, avail);
+        if (need == SIZE_MAX) {
+            ESP_LOGW(TAG, "unknown message type %u from the viewer, dropping it", p[0]);
             drop_client(s);
             return;
         }
-        if (s->rxlen - off < BB9780_HEADER_SIZE + len) {
+        if (need == 0 || avail < need) {
             break;
         }
-        handle_msg(s, h[0], h + BB9780_HEADER_SIZE, len);
-        off += BB9780_HEADER_SIZE + len;
+        if (!handle_msg(s, p, need)) {
+            return;
+        }
+        off += need;
     }
     memmove(s->rxbuf, s->rxbuf + off, s->rxlen - off);
     s->rxlen -= off;
@@ -1061,8 +1317,15 @@ static void configure_client(int fd)
     struct timeval tv = {.tv_sec = 3};
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); // a stalled phone fails sends
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); // bounds the HELLO wait
+#ifdef TCP_KEEPIDLE
+    // Plain viewers send nothing while idle: TCP keepalive finds one that vanished in ~16 s
+    int idle = 10, interval = 2, count = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count);
+#endif
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv); // a stalled viewer fails sends
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); // bounds the handshake
 }
 
 static void server_task(void *arg)
@@ -1097,8 +1360,12 @@ static void server_task(void *arg)
                 start_session(s, fd, addr);
             }
         }
-        // A phone that went out of range sends no FIN: time it out (it answers pings every 2 s)
-        if (s->client_fd >= 0 && esp_timer_get_time() - s->last_rx_us > RX_TIMEOUT_US) {
+        // The phone answers pings every 2 s, so silence means it went out of range (no FIN).
+        // Plain viewers are quiet when idle; TCP keepalive covers them.
+        portENTER_CRITICAL(&s->mux);
+        bool pings = s->caps_next.ext;
+        portEXIT_CRITICAL(&s->mux);
+        if (s->client_fd >= 0 && pings && esp_timer_get_time() - s->last_rx_us > RX_TIMEOUT_US) {
             ESP_LOGW(TAG, "phone silent for %d s", RX_TIMEOUT_US / 1000000);
             drop_client(s);
         }
@@ -1129,7 +1396,9 @@ static void free_io(bb9780_io_t *s)
     heap_caps_free(s->fb);
     heap_caps_free(s->shadow);
     free(s->dirty);
-    free(s->txbuf);
+    free(s->upd_dirty);
+    free(s->boxes);
+    heap_caps_free(s->txbuf);
     free(s->batch);
     free(s->pack_work);
     free(s->pack_px);
@@ -1170,6 +1439,14 @@ static esp_err_t open_listener(bb9780_io_t *s)
     return ESP_OK;
 }
 
+
+// Internal RAM if there is room, else PSRAM
+static void *alloc_fast(size_t size)
+{
+    void *p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return p ? p : heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+}
+
 esp_err_t esp_lcd_new_panel_io_bb9780(const esp_lcd_panel_io_bb9780_config_t *config, esp_lcd_panel_io_handle_t *ret_io)
 {
     ESP_RETURN_ON_FALSE(config && ret_io, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
@@ -1192,7 +1469,10 @@ esp_err_t esp_lcd_new_panel_io_bb9780(const esp_lcd_panel_io_bb9780_config_t *co
     s->win_y1 = config->height - 1;
     s->cols = (config->width + CELL_W - 1) / CELL_W;
     s->rows = (config->height + CELL_H - 1) / CELL_H;
-    s->txcap = TX_HEADER + (size_t)config->width * CELL_H * 2;
+    s->max_boxes = s->cols * s->rows; // at most one per cell
+    // One strip: STRIP_BYTES of raw pixels, plus pack's length or one byte per
+    // Hextile tile (a strip is at most a cell row, so two tile rows, high)
+    s->txcap = RECT_HEADER + 4 + STRIP_BYTES + (size_t)(config->width / 16 + 1) * 2;
 
     // The framebuffer goes to PSRAM when there is some
     size_t fb_size = (size_t)config->width * config->height * 2;
@@ -1205,11 +1485,13 @@ esp_err_t esp_lcd_new_panel_io_bb9780(const esp_lcd_panel_io_bb9780_config_t *co
         s->shadow = heap_caps_calloc(1, fb_size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     }
     s->dirty = calloc(s->rows, sizeof(uint32_t));
-    s->txbuf = heap_caps_malloc(s->txcap, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s->upd_dirty = calloc(s->rows, sizeof(uint32_t));
+    s->boxes = calloc(s->max_boxes, sizeof(bb9780_box_t));
+    s->txbuf = alloc_fast(s->txcap);
     s->batch = heap_caps_malloc(BATCH_CAP, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     // Encoder scratch in fast internal RAM; the move search's hash tables are fine in PSRAM
     s->pack_work = heap_caps_malloc(sizeof(bb9780_pack_work_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    s->pack_px = heap_caps_malloc((size_t)config->width * CELL_H * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s->pack_px = heap_caps_malloc(STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // pack is 16-bit only
     size_t move_size = bb9780_move_work_size(config->width, config->height);
     s->move_work = heap_caps_malloc(move_size, MALLOC_CAP_SPIRAM);
     if (!s->move_work) {
@@ -1225,7 +1507,8 @@ esp_err_t esp_lcd_new_panel_io_bb9780(const esp_lcd_panel_io_bb9780_config_t *co
         free_io(s);
         return ESP_ERR_NO_MEM;
     }
-    if (!s->dirty || !s->txbuf || !s->batch || !s->pack_work || !s->pack_px || !s->move_work || !s->fb_lock || !s->send_lock || !s->exited || !s->keys) {
+    if (!s->dirty || !s->upd_dirty || !s->boxes || !s->txbuf || !s->batch || !s->pack_work || !s->pack_px || !s->move_work ||
+        !s->fb_lock || !s->send_lock || !s->exited || !s->keys) {
         free_io(s);
         return ESP_ERR_NO_MEM;
     }
@@ -1258,8 +1541,9 @@ esp_err_t esp_lcd_new_panel_io_bb9780(const esp_lcd_panel_io_bb9780_config_t *co
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "listening on port %u, framebuffer %ux%u in %s", config->port, config->width, config->height,
-             esp_ptr_external_ram(s->fb) ? "PSRAM" : "internal RAM");
+    ESP_LOGI(TAG, "VNC server on port %u%s, framebuffer %ux%u in %s", config->port,
+             config->password && config->password[0] ? " (password)" : " (no password)", config->width,
+             config->height, esp_ptr_external_ram(s->fb) ? "PSRAM" : "internal RAM");
     *ret_io = &s->base;
     return ESP_OK;
 }
@@ -1345,8 +1629,9 @@ esp_err_t esp_lcd_bb9780_get_stats(esp_lcd_panel_io_handle_t io, esp_lcd_bb9780_
     return ESP_OK;
 }
 
-// Sends a small message from an application task
-static esp_err_t send_app_msg(esp_lcd_panel_io_handle_t io, uint8_t type, const uint8_t *p, size_t len)
+
+// Sends an extension message from an application task: only the phone app understands them
+static esp_err_t send_app_ext(esp_lcd_panel_io_handle_t io, uint8_t kind, const uint8_t *p, size_t len)
 {
     bb9780_io_t *s = bb9780_io_from_handle(io);
     ESP_RETURN_ON_FALSE(s, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
@@ -1355,7 +1640,7 @@ static esp_err_t send_app_msg(esp_lcd_panel_io_handle_t io, uint8_t type, const 
     }
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (s->client_fd >= 0) {
-        err = send_msg(s, type, p, len) ? ESP_OK : ESP_FAIL;
+        err = !s->caps.ext ? ESP_ERR_NOT_SUPPORTED : (send_ext(s, kind, p, len) ? ESP_OK : ESP_FAIL);
     }
     xSemaphoreGive(s->send_lock);
     return err;
@@ -1365,7 +1650,7 @@ esp_err_t esp_lcd_bb9780_vibrate(esp_lcd_panel_io_handle_t io, uint16_t ms)
 {
     uint8_t p[2];
     put_u16(p, ms);
-    return send_app_msg(io, BB9780_MSG_VIBRATE, p, sizeof p);
+    return send_app_ext(io, BB9780_EXT_VIBRATE, p, sizeof p);
 }
 
 esp_err_t esp_lcd_bb9780_tone(esp_lcd_panel_io_handle_t io, uint16_t hz, uint16_t ms, uint8_t volume)
@@ -1374,5 +1659,5 @@ esp_err_t esp_lcd_bb9780_tone(esp_lcd_panel_io_handle_t io, uint16_t hz, uint16_
     put_u16(p, hz);
     put_u16(p + 2, ms);
     p[4] = MIN(volume, 100);
-    return send_app_msg(io, BB9780_MSG_TONE, p, sizeof p);
+    return send_app_ext(io, BB9780_EXT_TONE, p, sizeof p);
 }

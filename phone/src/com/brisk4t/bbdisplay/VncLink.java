@@ -10,19 +10,42 @@ import javax.microedition.io.Connector;
 import javax.microedition.io.SocketConnection;
 
 import net.rim.device.api.system.Alert;
+import net.rim.device.api.system.Clipboard;
 
 /**
- * A VNC server as the display: any computer running one (TigerVNC, wayvnc,
- * x11vnc, macOS Screen Sharing, ...). Connects (and reconnects), decodes
- * updates into the Frame and sends the trackpad and keyboard as a mouse and
- * X keysyms. One update request is outstanding at a time, so updates never
- * queue up ahead of what the phone can show.
+ * The link to a VNC server: an ESP32 running the esp_lcd_bb9780 driver, or any
+ * computer (TigerVNC, wayvnc, x11vnc, macOS Screen Sharing, ...). Connects
+ * (and reconnects), decodes updates into the Frame and sends the trackpad and
+ * keyboard as a mouse and X keysyms. Two update requests are kept
+ * outstanding, so the next update can start while one is being drawn, but
+ * updates never queue up further ahead of what the phone can show.
+ *
+ * The ESP32 also speaks private extensions (bb9780_protocol.h): pack tiles,
+ * and messages for the trackpad mode, vibration, tones, pings and encoder
+ * rolls. Other servers simply never send them.
  */
-final class VncLink implements Runnable, Remote, Rfb.Sink {
+final class VncLink implements Runnable, Rfb.Sink {
+    /** Told when the ESP32 switches the trackpad between cursor and encoder (Proto.NAV_*). */
+    interface NavListener {
+        void navModeChanged(int mode);
+    }
+
+    // Most compact first: pack (ESP32), Tight (with JPEG for photo-like areas),
+    // ZRLE; then the simple ones every server has
+    private static final int JPEG_QUALITY = 8;  // 0-9
+    private static final int COMPRESS_LEVEL = 6; // 0-9: Wi-Fi is slow, the server's CPU isn't
     private static final int[] ENCODINGS = {
-        Rfb.ENC_COPYRECT, Rfb.ENC_HEXTILE, Rfb.ENC_RRE, Rfb.ENC_RAW,
-        Rfb.ENC_CURSOR, Rfb.ENC_DESKTOP_SIZE, Rfb.ENC_LAST_RECT};
+        Rfb.ENC_PACK, Rfb.ENC_TIGHT, Rfb.ENC_ZRLE, Rfb.ENC_COPYRECT, Rfb.ENC_HEXTILE, Rfb.ENC_RRE, Rfb.ENC_RAW,
+        Rfb.ENC_CURSOR, Rfb.ENC_DESKTOP_SIZE, Rfb.ENC_LAST_RECT, Rfb.ENC_BB_EXT,
+        Rfb.ENC_JPEG_QUALITY_0 + JPEG_QUALITY, Rfb.ENC_COMPRESS_LEVEL_0 + COMPRESS_LEVEL};
+    // The phone's Wi-Fi sleeps between beacons (100 ms) when idle, which delays
+    // everything sent to it; frequent tiny transmissions keep it awake. To an
+    // ESP32 those are pings, one at a time, so they can never pile up in the
+    // send buffer ahead of update requests.
     private static final int KEEP_AWAKE_MS = 20;
+    private static final int PING_EVERY_MS = 1000; // to an ESP32, when not keeping awake
+    private static final int SILENT_MS = 8000;     // no PONG for this long: the link is stuck, reconnect
+    private static final int REQUESTS_AHEAD = 2;
 
     // X keysyms
     private static final int XK_BACKSPACE = 0xff08;
@@ -44,6 +67,7 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
     private final int port;
     private final String password;
     private final Frame frame;
+    private final NavListener navListener;
     private volatile boolean stopped;
     private volatile boolean keepAwake;
     private volatile Pointer pointer;
@@ -58,6 +82,14 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
 
     private Rfb rfb;
     private boolean fullNext; // ask for the whole screen next (after a resize)
+    private volatile boolean extServer; // the server sent a BB9780 message: it's an ESP32
+    private int navMode = Proto.NAV_POINTER;
+    private volatile int rttMs;
+    private final RimJpeg jpeg = new RimJpeg();
+    private volatile String lastClip; // the clipboard as last sent or received
+    private volatile boolean pingOut; // a ping is waiting for its PONG
+    private volatile long pingSent;
+    private volatile long pongAt;
 
     // The mouse as last sent
     private volatile int mx, my, buttons;
@@ -71,11 +103,12 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
     private volatile int decodeMs;
     private volatile long resultUntil;
 
-    VncLink(String host, int port, String password, Frame frame) {
+    VncLink(String host, int port, String password, Frame frame, NavListener navListener) {
         this.host = host;
         this.port = port;
         this.password = password;
         this.frame = frame;
+        this.navListener = navListener;
     }
 
     public void setKeepAwake(boolean on) {
@@ -94,12 +127,9 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
                 tick();
             }
         }, 1000, 1000);
-        // VNC has no ping; a mouse event that changes nothing keeps the phone's Wi-Fi awake
         timer.schedule(new TimerTask() {
             public void run() {
-                if (keepAwake && live && System.currentTimeMillis() - lastTx >= KEEP_AWAKE_MS) {
-                    send(Rfb.pointerEvent(buttons, mx, my));
-                }
+                pingOrKeepAwake();
             }
         }, KEEP_AWAKE_MS, KEEP_AWAKE_MS);
     }
@@ -166,7 +196,13 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
         }
 
         // The handshake writes directly: nothing else sends until live
+        extServer = false;
+        pingOut = false;
+        pongAt = 0;
+        setNavMode(Proto.NAV_POINTER); // until an ESP32 says otherwise
         rfb = Rfb.connect(i, o, password, frame.bigEndian, ENCODINGS);
+        rfb.jpeg = jpeg;
+        lastClip = clipboardText(); // only changes made from now on are sent
         frame.setFbSize(rfb.width, rfb.height);
         mx = frame.cursorX(); // where the phone's cursor is, so keep-awake events don't move it
         my = frame.cursorY();
@@ -174,6 +210,9 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
         showResult(rfb.name + " " + rfb.width + "x" + rfb.height);
         live = true;
         send(Rfb.updateRequest(false, 0, 0, rfb.width, rfb.height));
+        for (int k = 1; k < REQUESTS_AHEAD; k++) {
+            send(Rfb.updateRequest(true, 0, 0, rfb.width, rfb.height));
+        }
         while (!stopped) {
             rfb.readMessage(this);
         }
@@ -207,6 +246,103 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
 
     public void bell() {
         Alert.startVibrate(100);
+    }
+
+    // The computer's clipboard becomes the phone's
+    public void cutText(String text) {
+        lastClip = text;
+        try {
+            Clipboard.getClipboard().put(text);
+        }
+        catch (Exception e) {
+            // the clipboard refused it: not worth dropping the link
+        }
+    }
+
+    private static String clipboardText() {
+        try {
+            Object o = Clipboard.getClipboard().get();
+            return o != null ? o.toString() : null;
+        }
+        catch (Exception e) {
+            return null;
+        }
+    }
+
+    // Sends the phone's clipboard when it has changed (computers only: the ESP32 has none)
+    private void syncClipboard() {
+        if (!live || extServer) {
+            return;
+        }
+        String c = clipboardText();
+        if (c != null && !c.equals(lastClip)) {
+            lastClip = c;
+            send(Rfb.cutText(c));
+        }
+    }
+
+    // The ESP32's extension messages
+    public void ext(int kind, byte[] p) {
+        extServer = true;
+        switch (kind) {
+        case Rfb.EXT_NAV_MODE:
+            if (p.length >= 1) {
+                setNavMode(p[0] == Proto.NAV_ENCODER ? Proto.NAV_ENCODER : Proto.NAV_POINTER);
+            }
+            break;
+        case Rfb.EXT_VIBRATE:
+            if (p.length >= 2) {
+                Alert.startVibrate(u16(p, 0));
+            }
+            break;
+        case Rfb.EXT_TONE:
+            if (p.length >= 5) {
+                try {
+                    Alert.startAudio(new short[] {(short) u16(p, 0), (short) u16(p, 2)}, p[4] & 0xFF);
+                }
+                catch (Exception e) {
+                    // no audio on this device, or it's muted
+                }
+            }
+            break;
+        case Rfb.EXT_STATE:
+            if (p.length >= 1) {
+                frame.setDisplayOn((p[0] & 1) != 0);
+            }
+            break;
+        case Rfb.EXT_PING:
+            send(Rfb.ext(Rfb.EXT_PONG, p)); // same token back
+            break;
+        case Rfb.EXT_PONG:
+            // The token is our send time, so every PONG gives a round trip
+            if (p.length >= 4) {
+                long now = System.currentTimeMillis();
+                int rtt = (int) now - s32(p, 0);
+                if (rtt >= 0 && rtt > rttMs) {
+                    rttMs = rtt; // the worst in this second
+                }
+                pongAt = now;
+                pingOut = false;
+            }
+            break;
+        default:
+            break; // newer ESP32 firmware: ignore what we don't know
+        }
+    }
+
+    private void setNavMode(int mode) {
+        if (mode != navMode) {
+            navMode = mode;
+            navListener.navModeChanged(mode);
+        }
+    }
+
+    private static int u16(byte[] p, int o) {
+        return (p[o] & 0xFF) << 8 | (p[o + 1] & 0xFF);
+    }
+
+    private static int s32(byte[] p, int o) {
+        return (p[o] & 0xFF) << 24 | (p[o + 1] & 0xFF) << 16 | (p[o + 2] & 0xFF) << 8 | (p[o + 3] & 0xFF);
     }
 
     // ---- input -----------------------------------------------------------
@@ -327,8 +463,12 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
         return code > 0xff ? 0x01000000 | code : -1; // other Unicode
     }
 
+    /** Encoder mode (ESP32 only): raw trackpad units and the button. */
     public void sendNav(int dx, int dy, boolean pressed) {
-        // no encoder mode over VNC
+        if (extServer) {
+            send(Rfb.ext(Rfb.EXT_NAV, new byte[] {(byte) (dx >> 8), (byte) dx, (byte) (dy >> 8), (byte) dy,
+                                                  (byte) (pressed ? 1 : 0)}));
+        }
     }
 
     public void showResult(String text) {
@@ -391,18 +531,51 @@ final class VncLink implements Runnable, Remote, Rfb.Sink {
         conn = null;
     }
 
+    // ---- every KEEP_AWAKE_MS ---------------------------------------------
+
+    // An ESP32 is pinged, one ping at a time: every KEEP_AWAKE_MS to keep the
+    // Wi-Fi awake, else every second for the round trip. A ping unanswered for
+    // SILENT_MS means the link is stuck: reconnect. Other servers have no ping,
+    // so a mouse event that changes nothing keeps the Wi-Fi awake.
+    private void pingOrKeepAwake() {
+        if (!live) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (extServer) {
+            if (pingOut) {
+                if (now - pingSent > SILENT_MS) {
+                    frame.setStatus("No answer from " + host + ", reconnecting...");
+                    closeConnection();
+                }
+            }
+            else if (now - pongAt >= (keepAwake ? KEEP_AWAKE_MS : PING_EVERY_MS)) {
+                int t = (int) now;
+                pingOut = true;
+                pingSent = now;
+                send(Rfb.ext(Rfb.EXT_PING, new byte[] {(byte) (t >> 24), (byte) (t >> 16), (byte) (t >> 8), (byte) t}));
+            }
+        }
+        else if (keepAwake && now - lastTx >= KEEP_AWAKE_MS) {
+            send(Rfb.pointerEvent(buttons, mx, my));
+        }
+    }
+
     // ---- once a second -----------------------------------------------------
 
     private void tick() {
         long now = System.currentTimeMillis();
+        syncClipboard();
         if (resultUntil != 0 && now > resultUntil && live) {
             resultUntil = 0;
             frame.setStatus(null);
         }
         Rfb r = rfb;
-        frame.setStats((bytes / 1024) + "KiB/s " + updates + "fps tile" + decodeMs + " paint" + frame.paintMs
-                       + " vnc " + (r != null ? r.width + "x" + r.height : "-") + (keepAwake ? " awake" : "")
-                       + (pointer != null ? "\n" + pointer.report() : ""));
+        frame.setStats((bytes / 1024) + "KiB/s " + updates + "fps " + (extServer ? "rtt" + rttMs + " " : "") + "tile"
+                       + decodeMs + " paint" + frame.paintMs + " " + (r != null ? r.width + "x" + r.height : "-")
+                       + (extServer ? (navMode == Proto.NAV_POINTER ? " cursor" : " focus") : "")
+                       + (keepAwake ? " awake" : "") + (pointer != null ? "\n" + pointer.report() : ""));
+        rttMs = 0;
         bytes = 0;
         updates = 0;
         decodeMs = 0;

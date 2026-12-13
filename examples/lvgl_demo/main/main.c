@@ -4,6 +4,7 @@
 // constructors (panel IO, panel, touch) are BB9780-specific. The trackpad is
 // a touch device (pointer mode), an LVGL encoder (encoder mode) or arrow keys
 // (keys mode); the app picks the mode and the phone follows.
+#include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
@@ -110,6 +111,8 @@ void app_main(void)
     esp_lcd_panel_io_handle_t io;
     esp_lcd_panel_io_bb9780_config_t io_cfg = ESP_LCD_PANEL_IO_BB9780_DEFAULT_CONFIG();
     io_cfg.on_connection = on_connection;
+    io_cfg.password = CONFIG_DEMO_VNC_PASSWORD;
+    io_cfg.name = "BB9780 LVGL demo";
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_bb9780(&io_cfg, &io));
 
     // The panel: little-endian RGB565 is LVGL's native format, so no byte swap
@@ -185,9 +188,10 @@ void app_main(void)
         esp_lcd_bb9780_get_stats(io, &st);
         ESP_LOGI(TAG, "%s, %" PRIu32 " connections, %" PRIu64 " KiB sent in %" PRIu32 " tiles / %" PRIu32
                       " frames, %" PRIu32 " moves, rtt %" PRIu32 " ms, frame %" PRIu32 " ms, %" PRIu32
-                      " trackpad units, free heap %u KiB",
+                      " trackpad units, free heap %u KiB (internal %u KiB)",
                  st.connected ? "connected" : "waiting for the phone", st.connections, st.bytes_sent / 1024,
                  st.tiles_sent, st.syncs_sent, st.moves_sent, st.rtt_ms, st.frame_ms, st.nav_units,
-                 (unsigned)(esp_get_free_heap_size() / 1024));
+                 (unsigned)(esp_get_free_heap_size() / 1024),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     }
 }

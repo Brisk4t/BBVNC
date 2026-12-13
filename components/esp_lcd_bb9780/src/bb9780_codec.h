@@ -77,8 +77,6 @@ bool bb9780_find_move(const uint16_t *now, const uint16_t *had, int stride, cons
 // Applies a move to a framebuffer
 void bb9780_apply_move(uint16_t *fb, int stride, const bb9780_move_t *m);
 
-// Writes a message header: u8 type, u24 big-endian payload length
-void bb9780_put_header(uint8_t *out, uint8_t type, uint32_t len);
 
 #ifdef __cplusplus
 }

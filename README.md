@@ -5,25 +5,31 @@ running LVGL, over Wi-Fi.
 
 On the ESP32 it is an ordinary `esp_lcd` display plus an `esp_lcd_touch`
 controller, so `esp_lvgl_port` and existing LVGL apps run on it unchanged.
-On the phone, the **BB Display** app shows the screen and sends input back.
-The same app is also a VNC viewer, so any computer running a VNC server
-can use the phone as a small wireless screen (see [VNC](#vnc)).
+Underneath, the driver is a VNC server: the phone's **BB Display** app is a
+VNC viewer that shows the screen and sends input back, and any other VNC
+viewer can connect too. The phone app asks for a few private extensions
+(compressed tiles, trackpad modes, vibrate). Because it is plain VNC, the
+same app also turns the phone into a small wireless screen for any computer
+(see [VNC](#vnc)).
 
 ```
-ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / TCP ══▶ BB Display (9780)
-                ◀─touch/keys──                              ◀══ trackpad, keyboard
+ESP32-S3 (LVGL) ──esp_lcd──▶ esp_lcd_bb9780 ══ Wi-Fi / VNC ══▶ BB Display (9780)
+                ◀─touch/keys──  (VNC server)               ◀══ trackpad, keyboard
+                                     ║
+                                     ╚══════ VNC ═══════▶ any VNC viewer
 ```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `components/esp_lcd_bb9780` | Panel IO (TCP server + emulated display controller), panel and touch drivers, key events |
+| `components/esp_lcd_bb9780` | Panel IO (VNC server + emulated display controller), panel and touch drivers, key events |
 | `components/bb9780_lvgl` | LVGL keypad (keyboard) and encoder (trackpad focus navigation) input devices |
 | `examples/lvgl_demo` | ESP32-S3 project: Wi-Fi access point + `esp_lvgl_port` + a dark home screen built for the trackpad |
 | `phone` | BB Display, the BlackBerry OS 6 app (Java, unsigned) |
-| `test` | Host tests: tile codec (C) and the phone's decoder against it (Java) |
-| `docs/protocol.md` | Wire protocol |
+| `test` | Host tests: tile codec and VNC encoders (C), the phone's decoders against them (Java) |
+| `tools/phone-display.sh` | Gives a computer a 480x360 VNC screen for the phone |
+| `docs/protocol.md` | What the VNC server does, and the phone's extensions |
 
 ## Using the driver
 
@@ -31,7 +37,8 @@ The setup is the one for an SPI panel with three different constructors:
 
 ```c
 esp_lcd_panel_io_handle_t io;
-esp_lcd_panel_io_bb9780_config_t io_cfg = ESP_LCD_PANEL_IO_BB9780_DEFAULT_CONFIG();
+esp_lcd_panel_io_bb9780_config_t io_cfg = ESP_LCD_PANEL_IO_BB9780_DEFAULT_CONFIG(); // port 5900
+io_cfg.password = "secret";                         // optional VNC password (8 characters count)
 esp_lcd_new_panel_io_bb9780(&io_cfg, &io);          // after Wi-Fi is started
 
 esp_lcd_panel_handle_t panel;
@@ -79,6 +86,9 @@ What maps to what:
   Wi-Fi tops out around 350 KiB/s, so small changes and scrolls are quick but
   a full-screen redraw of new content takes a few hundred milliseconds. A phone that connects
   late, or reconnects, gets the whole screen; the app never has to redraw.
+- **Memory:** two 338 KiB framebuffers in PSRAM (what LVGL drew and what the
+  phone shows) plus about 100 KiB for the scroll search; about 50 KiB of
+  internal RAM (encoder buffers and the two task stacks).
 - **Panel ops:** `mirror`, `swap_xy` (so `esp_lvgl_port` rotation works),
   `invert_color`, `set_gap`, `disp_on_off` and `disp_sleep` behave as on a
   MIPI-DCS panel. `set_brightness` isn't supported: the phone's backlight API
@@ -120,13 +130,14 @@ cd examples/lvgl_demo
 idf.py set-target esp32s3 build flash monitor
 ```
 
-It starts a Wi-Fi access point **BB9780-LVGL** (password `blackberry`) and
+It starts a Wi-Fi access point **BB9780-LVGL** (password `blackberry`), a
+VNC server on port 5900 (no VNC password unless set in menuconfig) and
 shows a dark home screen: a grid of app tiles that the trackpad moves through
 in keys mode, a status bar with the link's round-trip time, and placeholder
 app pages (encoder mode) that the Back key leaves. The last tile switches the
 trackpad between focus navigation and the cursor. `idf.py menuconfig` →
 *BB9780 demo* switches to joining an existing network, changes the network
-name and password, picks the starting trackpad mode, or swaps in LVGL's
+name and password, sets a VNC password, picks the starting trackpad mode, or swaps in LVGL's
 widgets demo (its on-screen keyboard hidden, a corner button to switch
 trackpad modes) or a test screen covering typing, vibrate, tone, an animation
 and live link statistics.
@@ -146,7 +157,7 @@ completely first, or the phone may need a reboot to finish the update.
 1. Join the ESP32's Wi-Fi network on the phone.
 2. Open **BB Display**. The start screen lists saved connections, most
    recently used first; click one to connect. A new install has *ESP32
-   display* at `192.168.4.1:7070` (access point mode). The menu adds, edits
+   display* at `192.168.4.1:5900` (access point mode). The menu adds, edits
    and deletes connections, and opens *Settings* (cursor speed, keep Wi-Fi
    awake, statistics) and *Help* (the controls).
 3. The screen appears. Menu → *Show statistics* shows KiB/s, frames/s and
@@ -171,16 +182,19 @@ JDE_HOME=/path/to/jde JAVA_HOME=/path/to/jdk8 phone/build.sh
 
 ## VNC
 
-Menu → *Add connection*, type *VNC server*, then the computer's address,
-port (5900 + display number) and, if the server asks for one, its VNC
-password. The phone speaks RFB 3.3/3.7/3.8 with security type
-*None* or *VNC password*, and the Raw, CopyRect, RRE and Hextile encodings
-in 16-bit colour. Servers that insist on TLS, VeNCrypt or vendor encryption
-must be set to allow one of those two (on a network you trust).
+Menu → *Add connection*, then the computer's address, port (5900 + display
+number) and, if the server asks for one, its VNC password. The phone speaks
+RFB 3.3/3.7/3.8 with security type *None* or *VNC password*, in 16-bit
+colour, with the Tight (including JPEG for photo-like areas), ZRLE, Hextile,
+RRE, CopyRect and Raw encodings; zlib is decoded by the app's own decoder.
+Servers that insist on TLS, VeNCrypt or vendor encryption must be set to
+allow one of those two (on a network you trust).
 
 - **Screen size:** a 480x360 remote screen fits exactly. A larger one is
   shown 480x360 at a time and the view follows the cursor; very large
   desktops may not fit in the phone's memory.
+- **Clipboard:** text copied on the computer lands in the phone's clipboard;
+  text copied on the phone is sent to the computer (Latin-1, as RFB has it).
 - **Trackpad:** a mouse, with the touchpad-style cursor. Click = left button,
   Alt + click = right button, Shift + trackpad = scroll wheel, Alt +
   trackpad = arrow keys. Menu → *Right click*, *Ctrl + next key* and
@@ -208,7 +222,12 @@ test/run.sh
 
 This runs the C tile codec under ASan/UBSan (round trips, run-length
 boundaries, overflow guard, compression of flat areas), then decodes the C
-encoder's output with the phone's Java decoder, then checks the VNC client's
-DES. With `VNC_TEST=host:port[:password]` it also runs the phone's VNC
-protocol code against that server: the screen fetched with Raw, Hextile and
-RRE, in both byte orders, must decode to the same pixels.
+encoder's output with the phone's Java decoder. Then the ESP32's VNC helpers:
+DES, and Hextile round trips in 8-, 16- and 32-bit pixel formats. Then the
+phone's VNC client decodes the ESP32's recorded updates (Hextile and pack)
+and checks its own DES and its zlib decoder (against java.util.zip, in
+flushed pieces as VNC servers send them). With `VNC_TEST=host:port[:password]`
+it also runs the phone's VNC protocol code against that server: the screen
+fetched twice per connection with Raw, Hextile, RRE, ZRLE and Tight, in both
+byte orders, must decode to the same pixels, and Tight with JPEG to nearly
+them.

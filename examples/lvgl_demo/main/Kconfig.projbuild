@@ -28,6 +28,15 @@ menu "BB9780 demo"
         range 1 13
         default 6
 
+    config DEMO_VNC_PASSWORD
+        string "VNC password (empty: none)"
+        default ""
+        help
+            Viewers, the phone included, must give this password. Only the
+            first 8 characters count, and VNC's password check is weak: it
+            keeps out casual visitors, not attackers. In access point mode
+            the Wi-Fi password already limits who can connect.
+
     choice DEMO_NAV
         prompt "Trackpad mode at start"
         default DEMO_NAV_ENCODER
