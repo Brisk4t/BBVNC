@@ -3,8 +3,6 @@ package com.brisk4t.bbvnc;
 import net.rim.device.api.system.Characters;
 import net.rim.device.api.ui.Field;
 import net.rim.device.api.ui.FieldChangeListener;
-import net.rim.device.api.ui.component.ButtonField;
-import net.rim.device.api.ui.component.LabelField;
 import net.rim.device.api.ui.container.HorizontalFieldManager;
 import net.rim.device.api.ui.container.PopupScreen;
 import net.rim.device.api.ui.container.VerticalFieldManager;
@@ -15,8 +13,9 @@ final class FKeyPopup extends PopupScreen {
 
     FKeyPopup(final VncLink vnc) {
         super(new VerticalFieldManager());
-        add(new LabelField("Send a function key", LabelField.NON_FOCUSABLE | Field.FIELD_HCENTER));
-        ButtonField focus = null;
+        Theme.popup(this);
+        add(Theme.label("Send a function key", Field.NON_FOCUSABLE | Field.FIELD_HCENTER));
+        Theme.Button focus = null;
         HorizontalFieldManager row = null;
         // One button per key; each row holds four
         for (int k = 1; k <= 12; k++) {
@@ -25,7 +24,7 @@ final class FKeyPopup extends PopupScreen {
                 add(row);
             }
             final int key = k;
-            ButtonField b = new ButtonField("F" + k, ButtonField.CONSUME_CLICK);
+            Theme.Button b = new Theme.Button("F" + k, 0);
             b.setChangeListener(new FieldChangeListener() {
                 public void fieldChanged(Field field, int context) {
                     last = key;

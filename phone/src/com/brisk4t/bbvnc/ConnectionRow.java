@@ -5,7 +5,7 @@ import net.rim.device.api.ui.Field;
 import net.rim.device.api.ui.Font;
 import net.rim.device.api.ui.Graphics;
 
-/** A two-line list row: a name and a grey detail line. Click or Enter runs its action. */
+/** A two-line list row: a name and a dimmer detail line. Click or Enter runs its action. */
 final class ConnectionRow extends Field {
     private static final int PAD = 6;
 
@@ -35,9 +35,10 @@ final class ConnectionRow extends Field {
         boolean focused = g.isDrawingStyleSet(Graphics.DRAWSTYLE_FOCUS);
         int fg = g.getColor(); // the theme's, which is light on the focus highlight
         g.setFont(titleFont);
+        g.setColor(focused ? fg : Theme.TEXT);
         g.drawText(title, PAD, PAD, Graphics.ELLIPSIS, getWidth() - 2 * PAD);
         g.setFont(detailFont);
-        g.setColor(focused ? fg : 0x808080);
+        g.setColor(focused ? fg : Theme.DIM);
         g.drawText(detail, PAD, PAD + titleFont.getHeight(), Graphics.ELLIPSIS, getWidth() - 2 * PAD);
         g.setColor(fg);
     }

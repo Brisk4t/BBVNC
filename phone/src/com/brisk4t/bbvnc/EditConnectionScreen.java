@@ -3,7 +3,6 @@ package com.brisk4t.bbvnc;
 import net.rim.device.api.ui.Field;
 import net.rim.device.api.ui.FieldChangeListener;
 import net.rim.device.api.ui.MenuItem;
-import net.rim.device.api.ui.component.ButtonField;
 import net.rim.device.api.ui.component.Dialog;
 import net.rim.device.api.ui.component.EditField;
 import net.rim.device.api.ui.component.Menu;
@@ -22,13 +21,13 @@ final class EditConnectionScreen extends MainScreen {
     EditConnectionScreen(Settings settings, Connection c) {
         this.settings = settings;
         this.editing = c;
-        setTitle(c == null ? "Add connection" : "Edit connection");
-        name = new EditField("Name: ", c != null ? c.name : "", 40, EditField.NO_NEWLINE);
-        host = new EditField("Address: ", c != null ? c.host : "", 64, EditField.NO_NEWLINE);
-        port = new EditField("Port: ", String.valueOf(c != null ? c.port : Connection.PORT), 5,
-                             EditField.NO_NEWLINE | EditField.FILTER_INTEGER);
-        password = new PasswordEditField("Password: ", c != null ? c.password : "", 64, EditField.NO_NEWLINE);
-        ButtonField save = new ButtonField("Save", ButtonField.CONSUME_CLICK | Field.FIELD_HCENTER);
+        Theme.apply(this, c == null ? "Add connection" : "Edit connection");
+        name = Theme.edit("Name: ", c != null ? c.name : "", 40, EditField.NO_NEWLINE);
+        host = Theme.edit("Address: ", c != null ? c.host : "", 64, EditField.NO_NEWLINE);
+        port = Theme.edit("Port: ", String.valueOf(c != null ? c.port : Connection.PORT), 5,
+                          EditField.NO_NEWLINE | EditField.FILTER_INTEGER);
+        password = Theme.password("Password: ", c != null ? c.password : "", 64, EditField.NO_NEWLINE);
+        Theme.Button save = new Theme.Button("Save", Field.FIELD_HCENTER);
         save.setChangeListener(new FieldChangeListener() {
             public void fieldChanged(Field field, int context) {
                 if (onSave()) {

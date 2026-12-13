@@ -70,6 +70,8 @@ final class SliderField extends Field {
     protected void paint(Graphics g) {
         int w = getWidth();
         int textH = getFont().getHeight();
+        int colour = g.getColor();
+        g.setColor(Theme.TEXT);
         g.drawText(label + ": " + value, PAD, PAD);
 
         // Track, filled up to the knob
@@ -77,17 +79,16 @@ final class SliderField extends Field {
         int right = w - PAD - KNOB / 2;
         int cy = PAD + textH + PAD + KNOB / 2;
         int kx = left + (right - left) * (value - min) / Math.max(1, max - min);
-        int colour = g.getColor();
-        g.setColor(0x808080);
+        g.setColor(Theme.LINE);
         g.fillRect(left, cy - TRACK_H / 2, right - left, TRACK_H);
-        g.setColor(0x2f7bf5);
+        g.setColor(Theme.ACCENT);
         g.fillRect(left, cy - TRACK_H / 2, kx - left, TRACK_H);
 
         boolean focus = isFocus();
         int r = focus ? KNOB / 2 : KNOB / 2 - 2;
         g.fillArc(kx - r, cy - r, 2 * r, 2 * r, 0, 360);
         if (!focus) {
-            g.setColor(0xffffff);
+            g.setColor(Theme.TEXT);
             g.fillArc(kx - r + 2, cy - r + 2, 2 * r - 4, 2 * r - 4, 0, 360);
         }
         g.setColor(colour);
